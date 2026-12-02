@@ -436,6 +436,19 @@ def self_test():
     assert edge_of(0, LAMBDA_GRID, "last") == "weak_end" and edge_of(len(LAMBDA_GRID) - 1, LAMBDA_GRID, "last") == "limit_end"
     print("  [PASS] tuning beats or matches C=1 in the simulated regime, and reports a choice at a grid end")
 
+    # 3b. the same at our smallest real training size: 226 questions x 10 answers and 896 features (Qwen TyDiQA-GP).
+    #     Wave 1's self-test used 20 features and 200 questions, where regularisation barely matters, and it passed.
+    Xs, ys, ps, Xh, yh, ph = sim_world(np.random.default_rng(2), 896, 226, 170, 10, 1.2, 1.5, 0.6)
+    for name, path, grid in (("ordinary", point_path, C_GRID), ("pairs", pair_path, C_GRID),
+                             ("fisher", fisher_question, LAMBDA_GRID)):
+        r = tuned(path, grid, Xs, ys, ps, Xh, c, scale=False)["within"]
+        base = path(Xs, ys, ps, Xh, (1.0,), 0)[0]
+        got, ref = score_pair(c, r["scores"], yh, ph)[1], score_pair(c, base, yh, ph)[1]
+        print("    (real size, %-8s tuned %.3f at %g%s; untuned setting 1: %.3f)"
+              % (name, got, r["value"], " " + r["edge"] if r["edge"] else "", ref))
+        assert got > ref - 0.02 and got > 0.5, (name, got, ref)
+    print("  [PASS] every reader tunes without harm at 226 training questions and 896 features")
+
     # 4. the inner held-out scores really are held out: a feature that only memorises the training rows
     #    looks perfect in-sample and at chance out of sample
     noise = rng.standard_normal((1000, 400))
