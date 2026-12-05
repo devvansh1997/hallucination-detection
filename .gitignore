@@ -238,3 +238,8 @@ analysis_out/
 *.log
 *.synctex.gz
 reports/
+
+# Self-test outputs: every script's --self-test writes these again; never tracked
+results/_selftest_*/
+results/session*_selftest_metrics.json
+slurm_logs/

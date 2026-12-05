@@ -1,50 +1,87 @@
-# Population HOSVD Hallucination Pipeline
+# LOTUS / hallucination detection: research code
 
-End-to-end mechanistic interpretability pipeline for detecting hallucination signatures in LLM residual-stream activations via tensor decomposition.
+Code behind the LOTUS paper (Tucker-2 summaries of hidden states, a forest on top) and the ACL 2027 evaluation
+audit built on it. Everything runs from this folder: scripts load each other by file name, and the Slurm stages run
+`python <script>` from the repo root. **Do not move scripts into subfolders** without changing every loader and
+submit script (planned for after the January 2027 deadline).
 
-## Anatomy
+- **Rules for working here:** `AGENTS.md` (conventions, cluster pitfalls, what never to do).
+- **History of every session and decision:** `docs/PROJECT_LOG.md`.
+- **New to the code:** `docs/ONBOARDING.md`, then `docs/HANDOFF_METHODS.md`.
+- **Current experiments (ACL 2027, Wave 2):** `docs/wave2/` holds one design document per experiment.
 
-| Constant | Value | Meaning |
-|----------|-------|---------|
-| L | 32 | Transformer layers |
-| D | 4096 | Hidden dimension |
-| N | 100 | Mock training population |
-| R_L | 5 | Layer-mode rank |
-| R_D | 64 | Hidden-mode rank |
+## How to read a script
 
-## Pipeline (5 Stages)
+Each numbered script is one experiment or one stage. Its docstring says why it exists, what it reads and writes, and
+how to read its result. Every script has `--self-test`. Most results go to `results/<topic>/`. Each `submit_*.sh`
+queues the cluster jobs for one script; see "Cluster" below.
 
-1. **Synthetic Harvest** — Generate mock residual-stream tensors `(32, T_i, 4096)` with variable sequence lengths and binary truth/lie labels.
-2. **Token Neutralization** — Mean-pool across the token axis to collapse each sample to `(32, 4096)`. Stack into `X_population` of shape `(100, 32, 4096)`.
-3. **Gram Matrix Trick** — Unfold along layer and hidden modes, form Gram matrices, eigendecompose to extract orthonormal factor matrices `U_L (32 x 5)` and `U_D (4096 x 64)`.
-4. **Core Compression & Centroid Vault** — Project each sample via `G_i = U_L^T @ x_i @ U_D` into core tensors `(5, 64)`. Compute mean centroids `C_truth` and `C_lie`.
-5. **Test-Time Detective** — For an unseen activation, project through the training factor matrices and compute Frobenius distance to each centroid.
+## Map of the scripts
 
-## Files
+**Shared core.** Other scripts load these by file name. Change them only with great care.
+
+| Script | Role |
+|---|---|
+| `26_grouped_baseline.py` | question-level (paper) split, robust scaling, Tucker-2 projection, `fit_eval` (forest / LR) |
+| `27_extract_band.py`, `28_eval_band.py`, `30_pin_manifest.py`, `31_eval_session03.py`, `33_eval_session04.py` | early-session helpers still imported by the pipeline |
+| `43_eval_phase2.py`, `44_eval_phase3.py` | LOTUS evaluation; `44` holds `CONDITION_SPECS` and loads the feature files |
+| `56_run_method.py` + `methods/` | one harness for every baseline method (perplexity, LN-entropy, lexical similarity, EigenScore, HalluGuard, ACT-ViT) |
+| `61_flatten_control.py` | feature reductions at matched width (`hosvd`, `flat_pca`, `layer_mean`, `random_proj`) |
+| `78_math_same_question.py` | GSM8K loaders, question folds, same-question statistics |
+| `92_text_and_forest.py`, `93_tuned_readers.py` | question bootstrap, text readers, tuned linear readers (Wave 1 onward) |
+
+**Data pipeline, per model and dataset** (run once; outputs live on the cluster)
+
+| Script | Stage |
+|---|---|
+| `39_generate_dataset.py` → `40_validate_dataset.py` | 10-beam generation, judge labels, validation |
+| `42_extract_phase2.py` | LOTUS summaries (`*_phase2_features.npz`) |
+| `44_eval_phase3.py`, `52_pipeline_summary.py` | LOTUS results and one report per model |
+| `49`–`51` | HARP on our generations; judge agreement with HARP |
+| `57`, `59`, `65`, `69`, `74`, `76`, `77` | further stores: all layers, ACT-ViT tensors, cross-reads, token states, RAGTruth, GSM8K |
+
+**Studies, by topic** (the paper and its ablations)
+
+| Topic | Scripts |
+|---|---|
+| Sessions 01–05: re-baselining and extraction forensics (history) | `26`–`38`, `41` |
+| PI-meeting figures | `45`–`48` |
+| Competitors: HalluGuard, ACT-ViT | `53`–`55`; `59`, `62`, `87`, `88` |
+| Ablations: layers, ranks, window, flattening, spectra, cross-model, K, cost | `57`, `58`, `60`, `61`, `63`–`66`, `85`, `86`, `89` |
+| Third model (Falcon-H1) | `67`, `68`, `71`, `72` |
+| Token and order studies (closed: order carries nothing) | `69`, `70`, `73`–`75`, `79`–`84` |
+| GSM8K | `76`–`78`, `84` |
+| ICLR rebuttal printout | `90` |
+| Split-protocol audit | `audit_split_protocols.py` |
+
+**ACL 2027 evaluation audit**
+
+| Wave | Script | What it answers |
+|---|---|---|
+| 1 | `91_within_question.py` | first within-question tests (untuned; superseded by 95/96) |
+| 1 | `92_text_and_forest.py` | text-only readers; forest vs linear |
+| 1 | `93_tuned_readers.py` | shared tuned readers (library) |
+| 1 | `94_answer_nll.py` | per-answer likelihoods for short QA (GPU) |
+| 1 | `95_tucker_gap.py` | why LR on Tucker-2 loses to flat PCA |
+| 1 | `96_within_question_full.py` | full within-question experiment, joint text baseline, matched pairs |
+| 2 | `97_provenance_check.py` | W2-E1: do the stored files describe the same answers; Table 1 label-free rows |
+
+## Cluster
+
+- **Where things run.** Newton (GPU, `highgpu`) and Stokes (high memory) share one filesystem. Data lives outside the repo in `../data`, `../data-math` and similar folders (see `config.yaml`).
+- **Submit scripts.** `submit_<topic>.sh` runs no Python. Run it from a plain login shell, with no conda env active and not inside `srun`. `DRY=1` checks inputs without queuing.
+- **Job stages.** `slurm/` holds the job stages; `analysis_stage.slurm` (CPU) and `rebuttal_stage.slurm` (GPU or CPU) run any script.
+- **Local checks.** Use the conda env `hal-det`.
+
+## Layout
 
 ```
-data.py    — SyntheticRaw Dataset class (generation + token pooling)
-utils.py   — gram_factor_matrices, get_g_pop, project_to_core
-main.py    — Full pipeline orchestration
+*.py            numbered scripts (above); audit_split_protocols.py
+submit_*.sh     cluster submitters, one per script or batch
+slurm/          job stages
+methods/        baseline methods for 56
+docs/           project log, onboarding, method notes, wave2/ design documents
+results/        small result files tracked in git (large outputs stay on the cluster)
+archive/        retired scripts and old reports, kept for provenance
+config.yaml     models, datasets, paths
 ```
-
-## Run
-
-```bash
-python main.py
-```
-
-### Expected Output
-
-```
-{'sub_dC': tensor(5.7293), 'sub_dH': tensor(5.7541), 'sub_diff': tensor(-0.0248), 'core_norm': tensor(5.2125)}
-```
-
-- `sub_dC` — Frobenius distance to truth centroid
-- `sub_dH` — Frobenius distance to hallucination centroid
-- `sub_diff` — `sub_dC - sub_dH` (negative = closer to truth)
-- `core_norm` — Frobenius norm of the compressed test core
-
-## Dependencies
-
-- `torch`
