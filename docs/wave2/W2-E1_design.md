@@ -148,3 +148,28 @@ The pass rule of section 5 is otherwise unchanged. Version 2 writes to `results/
 - **The question-level rows of Table 1 were almost certainly produced with this harness on these data.** Several cells match to 0.00–0.02 points.
 - **But the score's direction is flipped in 6 cells.** This is not an optimistic choice: LLaMA TruthfulQA EigenScore is published at 47.60, the flipped and worse of the two values. It is consistent with reading the harness's `pooled_auroc_flipped` field instead of `pooled_auroc` in some cells. That is an explanation, not something shown.
 - **The paper uses the harness values,** with each method's direction fixed by its definition and never chosen on test data.
+
+## 11. Run 2 result (version 2; 2026-12-04)
+
+Commit `a6da30e`; jobs 1293173 (Qwen) and 1293174 (LLaMA); results in `results/provenance_v2/`.
+
+**Verdict: PASS.** Part A passes in all 4 cells; part B results are complete.
+
+| Cell | Files (check 1–2) | Answers replayed | Lowest own-row feature correlation | Largest likelihood difference | Likelihood near-ties | Swap control |
+|---|---|---|---|---|---|---|
+| Qwen TruthfulQA | pass (8170 rows) | 120 | 0.99957 | 0.0000 | 13 | caught |
+| Qwen TyDiQA-GP | pass (4400 rows) | 120 | 0.99970 | 0.0000 | 14 | caught |
+| LLaMA TruthfulQA | pass (8170 rows) | 120 | 0.99925 | 0.0000 | 12 | caught |
+| LLaMA TyDiQA-GP | pass (4400 rows) | 120 | 0.99607 | 0.0000 | 4 | caught |
+
+- **The likelihood replay matches exactly.** `nll_per_beam` runs a fresh forward pass (no cache), so the exact match is expected: the same code, batches and weights give the same numbers deterministically. It does not mean the stored file was read back.
+- **Closest-sibling likelihood gaps,** worked out from the stored values of the replayed questions: median 0.014–0.027 nats. Answers inside the 0.001 tie band are exactly the reported near-ties. For those, the likelihood cannot tell siblings apart and the feature identity test decides; it passed for every one.
+- **Version 1's unpadded replay was off by 0.01–0.18 nats,** which is the size of these gaps. That is why version 1 could not pass.
+- **No answer was empty and no question had duplicate answers.**
+
+**Part B** is unchanged from run 1:
+- 5 of 16 published values reproduce within 2 points;
+- 6 more match only 100 minus the harness value;
+- 5 match neither, of which 3 are perplexity.
+
+See section 10.
