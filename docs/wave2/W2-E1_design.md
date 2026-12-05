@@ -115,3 +115,36 @@ I also scored 18 alternatives per cell: mean or total likelihood, or answer leng
    - `METHODS="perplexity ln_entropy lexical_similarity eigenscore" DATASETS="truthfulqa tydiqa_gp" bash submit_methods.sh`
 3. When all 18 jobs have finished, inside `hal-det`: `python 97_provenance_check.py --summarize`.
 4. Copy `results/provenance/` and the 16 `results/methods/` files back for the audit.
+
+---
+
+## 10. Revision after run 1 (2026-12-04)
+
+**Run 1** (commit `a4d0e65`; jobs 1292978 and 1292979; results kept unchanged in `results/provenance/`) gave **FAIL** in all 4 cells under the rule of section 5. The failures came from two of the check's own criteria, not from a misalignment in the data.
+
+**What run 1 showed.**
+- **Checks 1 and 2 pass in all 4 cells.** Row counts, question ids, labels and token counts all agree.
+- **Every swap control was caught.**
+- **The features replay identifies its own row.** All 480 replayed answers match their own stored feature row better than every sibling's. The correlation is at least 0.9993 for 478 of them and 0.996 for two LLaMA TyDiQA-GP answers.
+- **All 143 failed answers failed the likelihood criterion, never the feature criterion.** The likelihoods of a question's ten siblings sit very close together: the median gap to the closest sibling is 0.003–0.007 nats. The replay differed from the stored value by a median 0.01–0.03 nats and at most 0.18 nats on Qwen, because it read each answer alone and unpadded, while 94 read the ten siblings in one padded batch, in bf16. At that noise level, a rule asking the replay to be closer to its own row than to any sibling cannot pass, whatever the data.
+
+**What changed in version 2** (decided after seeing run 1, and stated as such):
+
+| Criterion | Version 1 | Version 2 | Reason |
+|---|---|---|---|
+| Likelihood replay | each answer alone, unpadded; tolerance 0.05 nats | `methods/perplexity.nll_per_beam`, the function that wrote the stored values, with each question's siblings as one batch in file order; tolerance 0.01 nats | Version 2 recomputes the stored values along the path that produced them. Agreement should then be near exact, which is what makes a sibling-level comparison meaningful. |
+| Feature correlation floor | 0.999 | 0.99 | The floor was a guess about bf16 precision; two answers came in at 0.996. The identity test (own row ahead of every sibling) is unchanged and is what proves alignment. |
+| Self-test | features-file swap; label change | adds a swap of two siblings inside the likelihood file | Run 1 showed the likelihood criterion needed its own test |
+
+The pass rule of section 5 is otherwise unchanged. Version 2 writes to `results/provenance_v2/`; the auditor sees both runs.
+
+**Part B finding from run 1.** It is independent of part A and stands as measured.
+
+| | Matches the harness value | Matches only 100 minus the harness value | Matches neither |
+|---|---|---|---|
+| Question-level methods (LN-Entropy, Lexical Similarity, EigenScore; 12 cells) | 4 | 6 | 2 |
+| Perplexity (4 cells) | 1 | 0 | 3 |
+
+- **The question-level rows of Table 1 were almost certainly produced with this harness on these data.** Several cells match to 0.00–0.02 points.
+- **But the score's direction is flipped in 6 cells.** This is not an optimistic choice: LLaMA TruthfulQA EigenScore is published at 47.60, the flipped and worse of the two values. It is consistent with reading the harness's `pooled_auroc_flipped` field instead of `pooled_auroc` in some cells. That is an explanation, not something shown.
+- **The paper uses the harness values,** with each method's direction fixed by its definition and never chosen on test data.

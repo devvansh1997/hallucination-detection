@@ -57,13 +57,14 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-DEFAULT_OUT = os.path.join(HERE, "results", "provenance")
+DEFAULT_OUT = os.path.join(HERE, "results", "provenance_v2")
+CHECK_VERSION = 2
 DATASETS = ("truthfulqa", "tydiqa_gp")
 WINDOW = list(range(16, 25))        # hidden-state indices of blocks 15..23, as 42 and 69
 N_QUESTIONS = 12
 SEED = 42
-CORR_MIN = 0.999
-NLL_TOL = 0.05
+CORR_MIN = 0.99      # v2; v1 used 0.999 (see docs/wave2/W2-E1_design.md, section 10)
+NLL_TOL = 0.01       # v2: the replay uses 94's own batched code path, so it should agree to ~0.001
 TIE_CORR = 1e-4      # a sibling within this of the own row's correlation is a near-tie, not a failure
 TIE_NLL = 1e-3       # the same for the likelihood (nats)
 
@@ -152,6 +153,33 @@ def replay_answer(model, ids, pl, device):
     return peak.cpu().numpy(), float(nll)
 
 
+class _Bundle:
+    """The parts of 56's DataBundle that methods/perplexity.nll_per_beam uses, restricted to some questions. Rows
+    keep their file indices and each question is one batch in file order, exactly as DataBundle.groups() gives it,
+    so the forward passes are the ones that produced 94's stored values."""
+
+    def __init__(self, model, seq, pid, questions, device):
+        self._m, self.device = model, device
+        self.input_ids, self.prompt_len = seq["input_ids"], seq["prompt_len"]
+        self.labels = np.zeros(len(pid), dtype=int)
+        self.prompt_id, self._q = np.asarray(pid), list(questions)
+
+    def model(self):
+        return self._m
+
+    def groups(self):
+        order = np.argsort(self.prompt_id, kind="stable")
+        return [(int(q), order[self.prompt_id[order] == q]) for q in self._q]
+
+
+def replay_nll_batched(model, seq, pid, questions, device):
+    """94's values, recomputed by 94's own function (methods/perplexity.nll_per_beam) on the chosen questions only.
+    Returns an array over all rows, NaN outside the chosen questions."""
+    from methods.perplexity import nll_per_beam
+    nll, _ = nll_per_beam(_Bundle(model, seq, pid, questions, device), log_every=10 ** 9)
+    return nll
+
+
 def corr(a, b):
     a, b = np.asarray(a, np.float64).ravel(), np.asarray(b, np.float64).ravel()
     return float(np.corrcoef(a, b)[0, 1])
@@ -181,6 +209,7 @@ def assignment(rows, keys, peaks, nlls, stored_peak, stored_nll):
 
 def check_cell(model, device, seq, man, stored_peak, stored_nll, log=print):
     chosen = pick_questions(man["label"], man["prompt_id"])
+    batched = replay_nll_batched(model, seq, man["prompt_id"], chosen, device)
     results, control = [], None
     for q in chosen:
         rows = np.flatnonzero(man["prompt_id"] == q)
@@ -188,7 +217,7 @@ def check_cell(model, device, seq, man, stored_peak, stored_nll, log=print):
         for r in rows:
             got = replay_answer(model, ids_of(seq["input_ids"][r]), int(seq["prompt_len"][r]), device)
             peaks.append(None if got is None else got[0])
-            nlls.append(None if got is None else got[1])
+            nlls.append(None if got is None else float(batched[r]))
         res = assignment(rows, man["key"], peaks, nlls, stored_peak, stored_nll)
         results += res
         if control is None:
@@ -238,7 +267,9 @@ def run(model_folder, data_dir, out_dir, device, datasets=DATASETS, model=None, 
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, trust_remote_code=True).to(device)
     model.eval()
     os.makedirs(out_dir, exist_ok=True)
-    report = {"model_folder": model_folder, "model_id": model_id, "cells": {}}
+    report = {"model_folder": model_folder, "model_id": model_id, "check_version": CHECK_VERSION,
+              "thresholds": {"corr_min": CORR_MIN, "nll_tol": NLL_TOL, "tie_corr": TIE_CORR, "tie_nll": TIE_NLL},
+              "cells": {}}
     for ds in datasets:
         print("  [%s/%s]" % (model_folder, ds), flush=True)
         seq = torch.load(os.path.join(data_dir, model_folder, "%s_sequences_v1.pt" % ds), weights_only=False)
@@ -313,7 +344,8 @@ def summarize(out_dir, methods_dir):
                                       "published": pub, "harness": round(ours, 2),
                                       "harness_std": round(100 * q["pooled_auroc_std"], 2),
                                       "difference": round(ours - pub, 2),
-                                      "reproduced": bool(abs(ours - pub) <= 2.0)})
+                                      "reproduced": bool(abs(ours - pub) <= 2.0),
+                                      "matches_flipped": bool(abs(100 - ours - pub) <= 2.0 < abs(ours - pub))})
     fails = [k for k, v in verdict["part_a"].items() if not v]
     if fails:
         verdict["verdict"] = "FAIL"
@@ -322,18 +354,22 @@ def summarize(out_dir, methods_dir):
     else:
         verdict["verdict"] = "INCOMPLETE"
     verdict["table1_reproduced"] = "%d of %d" % (sum(x["reproduced"] for x in verdict["part_b"]), len(verdict["part_b"]))
+    verdict["table1_matches_only_flipped"] = int(sum(x["matches_flipped"] for x in verdict["part_b"]))
     print("  PART A (provenance): " + ", ".join("%s %s" % (k, "PASS" if v else "FAIL")
                                                 for k, v in verdict["part_a"].items()))
     print("  PART B (Table 1 label-free rows, pooled AUROC x 100, question split, mean over 5 seeds)")
     print("    %-22s %-11s %-19s %-9s %9s %9s %8s  %s" % ("model", "dataset", "method", "unit", "published",
                                                          "harness", "diff", "status"))
     for x in verdict["part_b"]:
+        st = "reproduced" if x["reproduced"] else ("matches 100 - harness (direction flipped)"
+                                                   if x["matches_flipped"] else "not reproduced")
         print("    %-22s %-11s %-19s %-9s %9.2f %9.2f %+8.2f  %s"
               % (x["model"], x["dataset"], x["method"], x["granularity"], x["published"], x["harness"],
-                 x["difference"], "reproduced" if x["reproduced"] else "not reproduced"))
+                 x["difference"], st))
     for m in verdict["missing"]:
         print("    MISSING %s" % m)
-    print("  W2-E1 VERDICT: %s  (Table 1 reproduced: %s)" % (verdict["verdict"], verdict["table1_reproduced"]))
+    print("  W2-E1 VERDICT: %s  (Table 1 reproduced: %s; %d more match only with the direction flipped)"
+          % (verdict["verdict"], verdict["table1_reproduced"], verdict["table1_matches_only_flipped"]))
     verdict["complete"] = True
     dst = os.path.join(out_dir, "w2e1_verdict.json")
     with open(dst + ".tmp", "w") as f:
@@ -375,8 +411,10 @@ def self_test():
                 peaks.append(np.zeros((9, 32), np.float32) if got is None else got[0])
                 nlls.append(np.nan if got is None else got[1])
         y = np.asarray(y)
-        torch.save({"input_ids": ids, "prompt_len": pls, "prompt_id": pid.tolist(), "all_hallucination_flag": y.tolist(),
-                    "decoded_text": ["x"] * len(y)}, os.path.join(tmp, mf, "%s_sequences_v1.pt" % ds))
+        seq_d = {"input_ids": ids, "prompt_len": pls, "prompt_id": pid.tolist(), "all_hallucination_flag": y.tolist(),
+                 "decoded_text": ["x"] * len(y)}
+        torch.save(seq_d, os.path.join(tmp, mf, "%s_sequences_v1.pt" % ds))
+        nlls = replay_nll_batched(model, seq_d, pid, np.unique(pid), "cpu")    # as 94 wrote them
         np.savez_compressed(os.path.join(tmp, mf, "%s_phase2_features.npz" % ds),
                             static_max=np.stack(peaks).astype(np.float16), label=y, prompt_id=pid)
         np.savez_compressed(os.path.join(tmp, mf, "%s_answer_nll.npz" % ds), nll=np.asarray(nlls),
@@ -400,6 +438,23 @@ def self_test():
     rep2 = run(mf, tmp, os.path.join(tmp, "out2"), "cpu", model=model, model_id="tiny")
     assert not rep2["cells"]["truthfulqa"]["pass"] and rep2["cells"]["tydiqa_gp"]["pass"]
     print("  [PASS] two siblings swapped in the stored features file are caught")
+
+    # restore the features file, then swap two siblings in the likelihood file instead
+    d["static_max"][[a, b]] = d["static_max"][[b, a]]
+    np.savez_compressed(os.path.join(tmp, mf, "truthfulqa_phase2_features.npz"), **d)
+    dn = dict(np.load(os.path.join(tmp, mf, "truthfulqa_answer_nll.npz")))
+    v = dn["nll"]
+    pair = max(((abs(v[i] - v[j]), i, j) for i in rows for j in rows
+                if i < j and np.isfinite(v[i]) and np.isfinite(v[j]) and man["key"][i] != man["key"][j]))
+    assert pair[0] > 2 * NLL_TOL, pair
+    dn["nll"] = v.copy()
+    dn["nll"][[pair[1], pair[2]]] = v[[pair[2], pair[1]]]
+    np.savez_compressed(os.path.join(tmp, mf, "truthfulqa_answer_nll.npz"), **dn)
+    rep_n = run(mf, tmp, os.path.join(tmp, "out_nll"), "cpu", model=model, model_id="tiny")
+    assert not rep_n["cells"]["truthfulqa"]["pass"]
+    dn["nll"] = v
+    np.savez_compressed(os.path.join(tmp, mf, "truthfulqa_answer_nll.npz"), **dn)
+    print("  [PASS] two siblings swapped in the stored likelihood file are caught")
 
     # a metadata corruption: one label flipped in the likelihood file
     d = dict(np.load(os.path.join(tmp, mf, "tydiqa_gp_answer_nll.npz")))
@@ -428,6 +483,7 @@ def self_test():
                     "pooled_auroc_std": 0.01}}}, f)
     v = summarize(out, meth)
     assert v["verdict"] == "PASS" and v["table1_reproduced"] == "12 of 16", v["table1_reproduced"]
+    assert v["table1_matches_only_flipped"] == 0
     with open(os.path.join(out, "provenance_llama-3.1-8b.json"), "w") as f:
         json.dump({"cells": {"truthfulqa": {"pass": False}, "tydiqa_gp": {"pass": True}}}, f)
     assert summarize(out, meth)["verdict"] == "FAIL"
