@@ -2,14 +2,14 @@
 # submit_w2e1.sh -- W2-E1 (provenance check and Table 1 label-free rows). No Slurm dependencies.
 #
 #   DRY=1 bash submit_w2e1.sh     check inputs, queue nothing
-#   bash submit_w2e1.sh           queue the 2 provenance jobs (check version 2; version 1 results stay in results/provenance/) (one per model, GPU, ~10-20 min each)
+#   bash submit_w2e1.sh           queue the 2 provenance jobs (check version 3, every row; versions 1-2 stay in results/provenance{,_v2}/) (one per model, GPU, ~30 min each)
 #
 # The 16 label-free baseline jobs (part B) go through the existing harness, from the same shell:
 #   METHODS="perplexity ln_entropy lexical_similarity eigenscore" DATASETS="truthfulqa tydiqa_gp" \
 #       bash submit_methods.sh
 # They skip any result that already exists and is complete.
 #
-# After all 18 jobs, inside hal-det:   python 97_provenance_check.py --summarize     (reads results/provenance_v2/)
+# After all 18 jobs, inside hal-det:   python 97_provenance_check.py --summarize     (reads results/provenance_v3/)
 #
 # RUN FROM A PLAIN NEWTON LOGIN SHELL: no conda env active, not inside srun/salloc. This script runs no Python.
 
@@ -25,7 +25,7 @@ fi
 HD_REPO="${HD_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 PART="${PART:-highgpu}"
 EXCLUDE="${EXCLUDE:-evc103}"
-OUTD="$HD_REPO/results/provenance_v2"
+OUTD="$HD_REPO/results/provenance_v3"
 mkdir -p "$HD_REPO/slurm_logs" "$OUTD"
 [ -f "$HD_REPO/97_provenance_check.py" ] || { echo "ERROR: 97_provenance_check.py missing -- git pull?" >&2; exit 1; }
 
@@ -50,9 +50,9 @@ for MO in qwen-2.5-7b-instruct llama-3.1-8b; do
         echo "  $NAME: already queued or running"; continue
     fi
     if [ "${DRY:-0}" = "1" ]; then
-        echo "  $NAME: would queue (GPU, mem 64G, 00:45:00): 97_provenance_check.py --model_folder $MO"; continue
+        echo "  $NAME: would queue (GPU, mem 64G, 01:30:00): 97_provenance_check.py --model_folder $MO"; continue
     fi
-    if ! jid=$(sbatch --parsable -p "$PART" --gres=gpu:1 --mem=64G --cpus-per-task=4 --time=00:45:00 \
+    if ! jid=$(sbatch --parsable -p "$PART" --gres=gpu:1 --mem=64G --cpus-per-task=4 --time=01:30:00 \
             --job-name="$NAME" ${EXCLUDE:+--exclude=$EXCLUDE} --export=ALL,HD_REPO="$HD_REPO",ENV_NAME=hal-det \
             "$HD_REPO/slurm/rebuttal_stage.slurm" 97_provenance_check.py --model_folder "$MO" 2>&1); then
         echo "ERROR: sbatch rejected $NAME:" >&2; printf '  %s\n' "$jid" >&2; exit 1
@@ -61,4 +61,4 @@ for MO in qwen-2.5-7b-instruct llama-3.1-8b; do
     N=$((N+1))
 done
 echo
-echo "Queued $N job(s). Logs: slurm_logs/prov-*_<jobid>.out   Results: results/provenance_v2/"
+echo "Queued $N job(s). Logs: slurm_logs/prov-*_<jobid>.out   Results: results/provenance_v3/"

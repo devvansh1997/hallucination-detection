@@ -1,42 +1,54 @@
 """
-97_provenance_check.py -- W2-E1 part A: do the stored files describe the answers they claim to? (GPU, minutes)
+97_provenance_check.py -- W2-E1 part A: do the stored files describe the answers they claim to? (GPU, ~30 min/model)
 
-WHY. Every later experiment joins three files row by row: the pinned generations (<ds>_sequences_v1.pt: tokens,
-text, labels), the LOTUS features (<ds>_phase2_features.npz) and the per-answer likelihoods (94's
-<ds>_answer_nll.npz). Until now the only join check was that question ids match. That cannot catch two answers of
-the same question swapped in one file. This script checks each link in a way that a swap cannot pass.
+WHY. Every later experiment joins three files row by row: the pinned generations (<ds>_sequences_v1.pt: token ids,
+prompt length, decoded text, labels), the LOTUS features (<ds>_phase2_features.npz) and the per-answer
+likelihoods (94's <ds>_answer_nll.npz). A question-id match cannot catch two answers of the same question swapped
+in one file. This script checks every link on EVERY row, in a way that a swap cannot pass.
 
-CHECKS, per model and dataset (TruthfulQA and TyDiQA-GP)
+CHECK VERSION 3 (2026-12-05; versions 1 and 2 and the audit that led here: docs/wave2/W2-E1_design.md, 10-12)
+
+CHECKS, per model and dataset (TruthfulQA and TyDiQA-GP), all on every row
   1. counts      the three files have the same number of rows
   2. metadata    question ids and labels agree across the three files; 94's token counts equal the generated
-                 token counts in the sequences file
-  3. replay      for 12 questions (seed 42; half known, half all-wrong where possible) every answer is read again
-                 by the model, one answer at a time with no padding:
-                   features    max over the answer tokens of hidden states 16..24 (42's peak summary) must correlate
-                               >= 0.999 with the stored row, AND more than with the stored row of every sibling
-                               whose answer tokens differ
-                   likelihood  mean NLL of the answer tokens within 0.05 nats of 94's stored value, AND closer to it
-                               than to every differing sibling's
-  4. control     two differing siblings are swapped in a copy of the stored rows; check 3 must flag both
-Siblings that differ only at the very end can have near-identical peaks: a sibling within 1e-4 of the own
-correlation (or 1e-3 nats of the own likelihood) counts as a near-tie, reported but not a failure.
-A cell PASSES when 1-4 all hold. Identical answer strings within a question are interchangeable and never count
-against a check.
+                 token counts; features have shape (N, 9, D) and are finite; a likelihood is finite exactly
+                 when the answer has tokens
+  3. text        the stored decoded_text equals tokenizer.decode(answer ids, skip_special_tokens=True).strip(),
+                 which is how 39 wrote it; and the ten answers of a question share one prompt (same prompt ids)
+  4. features    every non-empty answer is read again by the model, alone and unpadded; its peak summary (max
+                 over answer tokens of hidden states 16..24, as 42) must correlate at least as well with its own
+                 stored row as with any differing sibling's (near-tie band 1e-4), and >= 0.98 (a sanity floor;
+                 the sibling comparison is the evidence)
+  5. likelihood  every question is read again through methods/perplexity.nll_per_beam, the function that wrote
+                 94's file, with the same batches; each answer must be within 1e-4 nats of its stored value
+  6. controls    on a copy of the stored rows, each channel alone must catch a corruption that check 1-5 is meant
+                 to catch: (a) features: the differing sibling pair with the smallest margin above the near-tie
+                 band is swapped; (b) likelihood: the differing sibling pair with the smallest gap above 2e-4
+                 nats is swapped, and one value is shifted by 5e-4; (c) text: two differing texts are swapped.
+                 Every control must flag the rows it corrupted.
+Identical answers within a question are interchangeable and never count against a check. Empty answers have no
+tokens: they are checked for text and metadata, skipped by 4 and 5, and never used as a sibling.
+A cell PASSES when 1-6 all hold on every row.
 
-WRITES results/provenance/manifest_<model>_<ds>.npz (one key per answer: SHA-256 of prompt and answer token ids,
-plus question id, beam position, label, token count, likelihood) and results/provenance/provenance_<model>.json
-("complete": true written last).
+WRITES results/provenance_v3/
+  manifest_<model>_<ds>.npz   per row: key (SHA-256 of length-delimited prompt and answer token ids), text_key
+                              (SHA-256 of the decoded text), question id, beam position, label, token count,
+                              stored likelihood
+  replay_<model>_<ds>.npz     per row: own and best-sibling correlation, replayed likelihood
+  provenance_<model>.json     per cell results, check version, this script's SHA-256, SHA-256 of the three input
+                              files, GPU name; "complete": true written last
 
 PART B (summarize). The label-free rows of the paper's Table 1 are recomputed with the harness (56's methods
 perplexity, ln_entropy, lexical_similarity, eigenscore; question-level split, 5 seeds) and compared with the
-published values. Semantic Entropy and HaloScope are dropped (no harness implementation; decided 2026-12-04).
-Each published value is "reproduced" (within 2.00 points) or "not reproduced"; either way the paper uses the
-harness value, because the published rows came from an external, unverified source (T-001).
+published values. "reproduced" means within 2.00 points; values that match only 100 minus the harness value are
+flagged as direction-flipped. Either way the paper uses the harness value with the direction fixed by the
+method's definition.
 
 W2-E1 VERDICT (fixed before the run)
-  PASS        all 4 cells pass part A, and all 16 harness rows (4 methods x 4 cells) exist
+  PASS        all 4 cells pass part A under check version 3 with this script, every row covered, and all 16
+              harness rows exist and describe the files they are named after
   FAIL        any cell fails part A: stop, find the mismatch, do not start W2-E2
-  INCOMPLETE  anything missing
+  INCOMPLETE  anything missing, stale or from another script version
   The Table 1 reproduction count is reported; it is not part of the verdict.
 
   python 97_provenance_check.py --self-test
@@ -57,16 +69,15 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-DEFAULT_OUT = os.path.join(HERE, "results", "provenance_v2")
-CHECK_VERSION = 2
+DEFAULT_OUT = os.path.join(HERE, "results", "provenance_v3")
+CHECK_VERSION = 3
 DATASETS = ("truthfulqa", "tydiqa_gp")
 WINDOW = list(range(16, 25))        # hidden-state indices of blocks 15..23, as 42 and 69
-N_QUESTIONS = 12
-SEED = 42
-CORR_MIN = 0.99      # v2; v1 used 0.999 (see docs/wave2/W2-E1_design.md, section 10)
-NLL_TOL = 0.01       # v2: the replay uses 94's own batched code path, so it should agree to ~0.001
-TIE_CORR = 1e-4      # a sibling within this of the own row's correlation is a near-tie, not a failure
-TIE_NLL = 1e-3       # the same for the likelihood (nats)
+CORR_MIN = 0.98      # sanity floor only (set before run 3; runs 1-2 never saw below 0.996); the sibling comparison is the evidence
+NLL_TOL = 1e-4       # the replay runs 94's own function on the same batches; run 2 agreed to 0.0000
+TIE_CORR = 1e-4      # a differing sibling within this of the own row's correlation is a near-tie, not a failure
+NLL_CONTROL_GAP = 2e-4   # the likelihood swap control uses a pair whose stored values differ by more than this
+NLL_SHIFT = 5e-4         # the single-value likelihood control shifts one stored value by this
 
 
 def _load(name, filename):
@@ -74,6 +85,20 @@ def _load(name, filename):
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
+
+
+def sha256_file(path, chunk=1 << 22):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+SCRIPT_SHA256 = sha256_file(os.path.abspath(__file__))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -94,8 +119,12 @@ def answer_key(prompt_ids, answer_ids):
     return h.hexdigest()
 
 
+def text_key(text):
+    return hashlib.sha256(b"t1" + text.encode("utf-8")).hexdigest()
+
+
 def build_manifest(seq):
-    """Per row: key, question id, beam position within its question (file order), label, generated token count."""
+    """Per row: key, text key, question id, beam position within its question (file order), label, token count."""
     pid = np.asarray(seq["prompt_id"], dtype=np.int64)
     keys, beam, ntok, seen = [], np.zeros(len(pid), dtype=np.int64), np.zeros(len(pid), dtype=np.int64), {}
     for i in range(len(pid)):
@@ -106,42 +135,83 @@ def build_manifest(seq):
         beam[i] = seen.get(int(pid[i]), 0)
         seen[int(pid[i])] = beam[i] + 1
     label = np.asarray([int(v) for v in seq["all_hallucination_flag"]], dtype=np.int64)
-    return {"key": np.asarray(keys), "prompt_id": pid, "beam": beam, "label": label, "n_tokens": ntok}
+    texts = seq.get("decoded_text")
+    tk = [text_key(t) if isinstance(t, str) else "" for t in (texts if texts is not None else [None] * len(pid))]
+    return {"key": np.asarray(keys), "text_key": np.asarray(tk), "prompt_id": pid, "beam": beam, "label": label,
+            "n_tokens": ntok}
 
 
-def file_checks(man, feats_pid, feats_label, nll_file):
+def decode_variants(tokenizer, answer_ids):
+    """The answer text as 39 wrote it: decode(skip_special_tokens=True).strip(). transformers changed the default
+    of clean_up_tokenization_spaces between versions, so both settings are tried; either may reproduce the file."""
+    out = []
+    for cu in (None, False, True):
+        try:
+            kw = {} if cu is None else {"clean_up_tokenization_spaces": cu}
+            t = tokenizer.decode(answer_ids, skip_special_tokens=True, **kw).strip()
+        except TypeError:
+            continue
+        if t not in out:
+            out.append(t)
+    return out
+
+
+def text_checks(seq, tokenizer, texts=None):
+    """Check 3 on every row. Returns the rows whose stored text differs from the decoded answer, and the questions
+    whose answers do not share one prompt."""
+    texts = seq.get("decoded_text") if texts is None else texts
+    pid = np.asarray(seq["prompt_id"], dtype=np.int64)
+    bad_text, prompts = [], {}
+    if texts is None or len(texts) != len(pid):
+        return {"text_present": False, "text_mismatch_rows": [], "prompt_mismatch_questions": [], "pass": False}
+    bad_prompt, examples, ws_only = set(), [], 0
+    for i in range(len(pid)):
+        ids = ids_of(seq["input_ids"][i])
+        pl = int(seq["prompt_len"][i])
+        got = decode_variants(tokenizer, ids[pl:].tolist())
+        if texts[i] not in got:
+            bad_text.append(i)
+            ws_only += any(" ".join(g.split()) == " ".join(texts[i].split()) for g in got)
+            if len(examples) < 5:
+                examples.append({"row": i, "stored": texts[i][:120], "decoded": got[0][:120]})
+        p = prompts.setdefault(int(pid[i]), ids[:pl])
+        if len(p) != pl or not np.array_equal(p, ids[:pl]):
+            bad_prompt.add(int(pid[i]))
+    return {"text_present": True, "text_mismatch_rows": bad_text, "prompt_mismatch_questions": sorted(bad_prompt),
+            "mismatch_whitespace_only": int(ws_only), "mismatch_examples": examples,
+            "pass": not bad_text and not bad_prompt}
+
+
+def file_checks(man, feats_pid, feats_label, feats_peak, nll_file):
     """Checks 1 and 2. nll_file: dict with prompt_id, label, n_tokens, nll."""
     n = len(man["key"])
     out = {"rows": {"sequences": n, "features": int(len(feats_pid)), "likelihoods": int(len(nll_file["nll"]))}}
-    out["counts_equal"] = len(feats_pid) == n == len(nll_file["nll"])
+    out["counts_equal"] = len(feats_pid) == n == len(nll_file["nll"]) == len(feats_peak)
     if not out["counts_equal"]:
+        out["pass"] = False
         return out
     out["question_ids_equal"] = bool(np.array_equal(feats_pid, man["prompt_id"])
                                      and np.array_equal(nll_file["prompt_id"], man["prompt_id"]))
     out["labels_equal"] = bool(np.array_equal(feats_label, man["label"]) and np.array_equal(nll_file["label"], man["label"]))
     out["token_counts_equal"] = bool(np.array_equal(nll_file["n_tokens"], man["n_tokens"]))
+    nonempty = man["n_tokens"] > 0
+    out["features_shape"] = list(feats_peak.shape)
+    out["features_ok"] = bool(feats_peak.ndim == 3 and feats_peak.shape[1] == len(WINDOW)
+                              and np.isfinite(feats_peak[nonempty]).all())
+    out["likelihoods_ok"] = bool(np.array_equal(np.isfinite(nll_file["nll"]), nonempty))
+    out["empty_answers"] = int((~nonempty).sum())
     out["duplicate_answers_within_question"] = int(n - len(set(zip(man["prompt_id"].tolist(), man["key"].tolist()))))
-    out["pass"] = all(out[k] for k in ("counts_equal", "question_ids_equal", "labels_equal", "token_counts_equal"))
+    out["pass"] = all(out[k] for k in ("counts_equal", "question_ids_equal", "labels_equal", "token_counts_equal",
+                                       "features_ok", "likelihoods_ok"))
     return out
 
 
-def pick_questions(label, pid, n_q=N_QUESTIONS, seed=SEED):
-    """n_q questions, half with at least one right answer and half all wrong, where enough of each exist."""
-    q = np.unique(pid)
-    all_wrong = np.asarray([label[pid == x].min() == 1 for x in q])
-    rng = np.random.default_rng(seed)
-    a, b = rng.permutation(q[~all_wrong]), rng.permutation(q[all_wrong])
-    k = min(n_q // 2, len(b))
-    chosen = list(b[:k]) + list(a[:n_q - k])
-    return np.asarray(sorted(chosen), dtype=np.int64)
-
-
 # ---------------------------------------------------------------------------------------------
-# replay (GPU) and the assignment test
+# replay (GPU)
 # ---------------------------------------------------------------------------------------------
 
 def replay_answer(model, ids, pl, device):
-    """(peak (9, D) float32, mean NLL) of one answer, unpadded and teacher-forced. None for an empty answer."""
+    """Peak (9, D) float32 of one answer, unpadded and teacher-forced. None for an empty answer."""
     import torch
     if len(ids) - pl < 1:
         return None
@@ -149,14 +219,13 @@ def replay_answer(model, ids, pl, device):
     with torch.no_grad():
         out = model(x, use_cache=False, output_hidden_states=True)
     peak = torch.stack([out.hidden_states[i][0, pl:, :] for i in WINDOW], dim=1).float().max(dim=0).values
-    nll = torch.nn.functional.cross_entropy(out.logits[0, pl - 1:-1, :].float(), x[0, pl:]).item()
-    return peak.cpu().numpy(), float(nll)
+    return peak.cpu().numpy()
 
 
 class _Bundle:
-    """The parts of 56's DataBundle that methods/perplexity.nll_per_beam uses, restricted to some questions. Rows
-    keep their file indices and each question is one batch in file order, exactly as DataBundle.groups() gives it,
-    so the forward passes are the ones that produced 94's stored values."""
+    """The parts of 56's DataBundle that methods/perplexity.nll_per_beam uses. Rows keep their file indices and
+    each question is one batch in file order, exactly as DataBundle.groups() gives it, so the forward passes are
+    the ones that produced 94's stored values."""
 
     def __init__(self, model, seq, pid, questions, device):
         self._m, self.device = model, device
@@ -173,8 +242,7 @@ class _Bundle:
 
 
 def replay_nll_batched(model, seq, pid, questions, device):
-    """94's values, recomputed by 94's own function (methods/perplexity.nll_per_beam) on the chosen questions only.
-    Returns an array over all rows, NaN outside the chosen questions."""
+    """94's values, recomputed by 94's own function (methods/perplexity.nll_per_beam). NaN for empty answers."""
     from methods.perplexity import nll_per_beam
     nll, _ = nll_per_beam(_Bundle(model, seq, pid, questions, device), log_every=10 ** 9)
     return nll
@@ -185,106 +253,218 @@ def corr(a, b):
     return float(np.corrcoef(a, b)[0, 1])
 
 
-def assignment(rows, keys, peaks, nlls, stored_peak, stored_nll):
-    """For each replayed row: does it match its own stored row, and better than every differing sibling's?
-    rows: row indices of one question; peaks/nlls: replays aligned with rows (None for empty answers)."""
-    res = []
-    for j, r in enumerate(rows):
-        if peaks[j] is None:
-            res.append({"row": int(r), "empty": True})
-            continue
-        own_c = corr(peaks[j], stored_peak[r])
-        own_d = abs(nlls[j] - stored_nll[r])
-        other = [s for s in rows if keys[s] != keys[r]]
-        best_other_c = max((corr(peaks[j], stored_peak[s]) for s in other), default=-1.0)
-        best_other_d = min((abs(nlls[j] - stored_nll[s]) for s in other), default=np.inf)
-        ok = (own_c >= CORR_MIN and own_c >= best_other_c - TIE_CORR
-              and own_d <= NLL_TOL and own_d <= best_other_d + TIE_NLL)
-        tie = bool(best_other_c >= own_c - TIE_CORR or best_other_d <= own_d + TIE_NLL)
-        res.append({"row": int(r), "corr_own": own_c, "corr_best_sibling": best_other_c,
-                    "nll_diff_own": own_d, "nll_diff_best_sibling": float(best_other_d), "pass": bool(ok),
-                    "near_tie": tie})
+# ---------------------------------------------------------------------------------------------
+# the assignment tests (pure functions of replayed and stored values, so the controls reuse them)
+# ---------------------------------------------------------------------------------------------
+
+def feature_assignment(rows, keys, peaks, stored_peak):
+    """Per non-empty row of one question: own correlation, best differing non-empty sibling's, pass, near-tie.
+    peaks[j] is None for an empty answer; empty answers are never siblings."""
+    res = {}
+    live = [j for j in range(len(rows)) if peaks[j] is not None]
+    for j in live:
+        r = rows[j]
+        own = corr(peaks[j], stored_peak[r])
+        other = [corr(peaks[j], stored_peak[rows[m]]) for m in live if keys[rows[m]] != keys[r]]
+        best = max(other) if other else -1.0
+        res[int(r)] = {"corr_own": own, "corr_best_sibling": best,
+                       "pass": bool(own >= CORR_MIN and own >= best - TIE_CORR),
+                       "near_tie": bool(best >= own - TIE_CORR)}
     return res
 
 
-def check_cell(model, device, seq, man, stored_peak, stored_nll, log=print):
-    chosen = pick_questions(man["label"], man["prompt_id"])
-    batched = replay_nll_batched(model, seq, man["prompt_id"], chosen, device)
-    results, control = [], None
-    for q in chosen:
-        rows = np.flatnonzero(man["prompt_id"] == q)
-        peaks, nlls = [], []
-        for r in rows:
-            got = replay_answer(model, ids_of(seq["input_ids"][r]), int(seq["prompt_len"][r]), device)
-            peaks.append(None if got is None else got[0])
-            nlls.append(None if got is None else float(batched[r]))
-        res = assignment(rows, man["key"], peaks, nlls, stored_peak, stored_nll)
-        results += res
-        if control is None:
-            # the control: swap the two most different non-empty siblings in a copy of the stored rows
-            cand = [j for j in range(len(rows)) if peaks[j] is not None]
-            pairs = [(corr(peaks[a], peaks[b]), a, b) for a in cand for b in cand
-                     if a < b and man["key"][rows[a]] != man["key"][rows[b]]]
-            pair = min(pairs)[1:] if pairs else None
+def nll_assignment(replayed, stored, nonempty):
+    """Per row: |replayed - stored| <= NLL_TOL for every non-empty answer."""
+    d = np.abs(replayed - stored)
+    ok = np.where(nonempty, d <= NLL_TOL, True)
+    return d, ok
+
+
+def check_cell(model, tokenizer, device, seq, man, stored_peak, stored_nll, log=print):
+    pid, keys = man["prompt_id"], man["key"]
+    nonempty = man["n_tokens"] > 0
+    questions = np.unique(pid)
+    n = len(pid)
+
+    # check 3: text and prompts, every row
+    tc = text_checks(seq, tokenizer)
+
+    # check 5: likelihood, every row, 94's own function and batches
+    t0 = time.time()
+    rep_nll = replay_nll_batched(model, seq, pid, questions, device)
+    nll_d, nll_ok = nll_assignment(rep_nll, stored_nll, nonempty)
+    t_nll = time.time() - t0
+
+    # check 4: features, every non-empty row, alone and unpadded
+    t0 = time.time()
+    corr_own, corr_sib = np.full(n, np.nan), np.full(n, np.nan)
+    feat_fail, feat_ties = [], 0
+    hard = None          # (margin, question rows, peaks, a, b) for the feature control
+    for q in questions:
+        rows = np.flatnonzero(pid == q)
+        peaks = [replay_answer(model, ids_of(seq["input_ids"][r]), int(seq["prompt_len"][r]), device) for r in rows]
+        fa = feature_assignment(rows, keys, peaks, stored_peak)
+        for r, x in fa.items():
+            corr_own[r], corr_sib[r] = x["corr_own"], x["corr_best_sibling"]
+            feat_ties += x["near_tie"]
+            if not x["pass"]:
+                feat_fail.append({"row": r, "corr_own": x["corr_own"], "corr_best_sibling": x["corr_best_sibling"]})
+        live = [j for j in range(len(rows)) if peaks[j] is not None]
+        for ia in live:
+            for ib in live:
+                if ia >= ib or keys[rows[ia]] == keys[rows[ib]]:
+                    continue
+                ma = corr(peaks[ia], stored_peak[rows[ia]]) - corr(peaks[ia], stored_peak[rows[ib]])
+                mb = corr(peaks[ib], stored_peak[rows[ib]]) - corr(peaks[ib], stored_peak[rows[ia]])
+                m = min(ma, mb)
+                if m > TIE_CORR and (hard is None or m < hard[0]):
+                    hard = (m, rows, peaks, rows[ia], rows[ib])
+    t_feat = time.time() - t0
+
+    # check 6: one control per channel, on copies of the stored rows
+    controls = {}
+    if hard is not None:
+        m, rows, peaks, a, b = hard
+        sp = stored_peak.copy()
+        sp[[a, b]] = sp[[b, a]]
+        fa = feature_assignment(rows, keys, peaks, sp)
+        controls["features_swap"] = {"rows": [int(a), int(b)], "margin": float(m),
+                                     "caught": bool(not fa[int(a)]["pass"] and not fa[int(b)]["pass"])}
+    else:
+        controls["features_swap"] = {"caught": False, "reason": "no differing pair above the near-tie band"}
+    best = None
+    for q in questions:
+        rows = [r for r in np.flatnonzero(pid == q) if nonempty[r]]
+        for ia in range(len(rows)):
+            for ib in range(ia + 1, len(rows)):
+                a, b = rows[ia], rows[ib]
+                g = abs(stored_nll[a] - stored_nll[b])
+                if keys[a] != keys[b] and g > NLL_CONTROL_GAP and (best is None or g < best[0]):
+                    best = (g, a, b)
+    if best is not None:
+        g, a, b = best
+        sn = stored_nll.copy()
+        sn[[a, b]] = sn[[b, a]]
+        _, ok = nll_assignment(rep_nll, sn, nonempty)
+        controls["likelihood_swap"] = {"rows": [int(a), int(b)], "gap": float(g),
+                                       "caught": bool(not ok[a] and not ok[b])}
+        sn = stored_nll.copy()
+        sn[a] += NLL_SHIFT
+        _, ok = nll_assignment(rep_nll, sn, nonempty)
+        controls["likelihood_shift"] = {"row": int(a), "shift": NLL_SHIFT, "caught": bool(not ok[a])}
+    else:
+        controls["likelihood_swap"] = controls["likelihood_shift"] = {"caught": False, "reason": "no usable pair"}
+    texts = list(seq["decoded_text"]) if tc["text_present"] else None
+    pair = None
+    if texts is not None:
+        for q in questions:
+            rows = np.flatnonzero(pid == q)
+            for ia in range(len(rows)):
+                for ib in range(ia + 1, len(rows)):
+                    if texts[rows[ia]] != texts[rows[ib]]:
+                        pair = (rows[ia], rows[ib])
+                        break
+                if pair:
+                    break
             if pair:
-                a, b = rows[pair[0]], rows[pair[1]]
-                sp, sn = stored_peak.copy(), stored_nll.copy()
-                sp[[a, b]] = sp[[b, a]]
-                sn[[a, b]] = sn[[b, a]]
-                swapped = assignment(rows, man["key"], peaks, nlls, sp, sn)
-                flagged = [x["row"] for x in swapped if not x.get("empty") and not x["pass"]]
-                control = {"swapped_rows": [int(a), int(b)], "flagged_rows": flagged,
-                           "caught": bool(a in flagged and b in flagged)}
-    scored = [x for x in results if not x.get("empty")]
-    out = {"questions": chosen.tolist(), "answers_replayed": len(scored),
-           "empty_answers_skipped": len(results) - len(scored),
-           "answers_failed": [x for x in scored if not x["pass"]],
-           "min_corr_own": min(x["corr_own"] for x in scored),
-           "max_nll_diff_own": max(x["nll_diff_own"] for x in scored),
-           "near_ties": int(sum(x["near_tie"] for x in scored)),
-           "swap_control": control}
-    out["pass"] = bool(not out["answers_failed"] and control is not None and control["caught"])
-    log("    replay: %d answers from %d questions | min own corr %.6f | max NLL diff %.4f | failed %d | "
-        "near-ties %d | swap control %s" % (out["answers_replayed"], len(chosen), out["min_corr_own"],
-                                            out["max_nll_diff_own"], len(out["answers_failed"]), out["near_ties"],
-                                            "caught" if control and control["caught"] else "NOT CAUGHT"),
+                break
+    if pair is not None:
+        a, b = pair
+        sw = list(texts)
+        sw[a], sw[b] = sw[b], sw[a]
+        t2 = text_checks(seq, tokenizer, texts=sw)
+        controls["text_swap"] = {"rows": [int(a), int(b)],
+                                 "caught": bool(a in t2["text_mismatch_rows"] and b in t2["text_mismatch_rows"])}
+    else:
+        controls["text_swap"] = {"caught": False, "reason": "no question with two different texts"}
+
+    live = nonempty & np.isfinite(corr_own)
+    margin = corr_own[live] - corr_sib[live]
+    margin = margin[np.isfinite(margin) & (corr_sib[live] > -1.0)]
+    nll_sib_within_tol = 0
+    for q in questions:
+        rows = [r for r in np.flatnonzero(pid == q) if nonempty[r]]
+        for r in rows:
+            if any(keys[s] != keys[r] and abs(stored_nll[s] - stored_nll[r]) <= NLL_TOL for s in rows):
+                nll_sib_within_tol += 1
+    out = {
+        "rows": n, "questions": int(len(questions)), "empty_answers": int((~nonempty).sum()),
+        "text": {"mismatch_rows": tc["text_mismatch_rows"][:50], "n_mismatch": len(tc["text_mismatch_rows"]),
+                 "mismatch_whitespace_only": tc.get("mismatch_whitespace_only"),
+                 "mismatch_examples": tc.get("mismatch_examples"),
+                 "prompt_mismatch_questions": tc["prompt_mismatch_questions"], "pass": tc["pass"]},
+        "likelihood": {"rows_replayed": int(nonempty.sum()), "max_diff": float(np.nanmax(nll_d[nonempty])),
+                       "n_fail": int((~nll_ok).sum()), "fail_rows": np.flatnonzero(~nll_ok)[:50].tolist(),
+                       "rows_with_a_differing_sibling_within_tol": int(nll_sib_within_tol),
+                       "seconds": round(t_nll, 1), "pass": bool(nll_ok.all())},
+        "features": {"rows_replayed": int(np.isfinite(corr_own).sum()), "n_fail": len(feat_fail),
+                     "fail_rows": feat_fail[:50], "min_corr_own": float(np.nanmin(corr_own)),
+                     "near_ties": int(feat_ties),
+                     "margin_own_minus_best_sibling": {"min": float(margin.min()) if len(margin) else None,
+                                                       "median": float(np.median(margin)) if len(margin) else None,
+                                                       "n": int(len(margin))},
+                     "seconds": round(t_feat, 1), "pass": not feat_fail},
+        "controls": controls,
+    }
+    out["coverage_complete"] = bool(out["features"]["rows_replayed"] == out["likelihood"]["rows_replayed"]
+                                    == int(nonempty.sum()))
+    out["pass"] = bool(tc["pass"] and out["likelihood"]["pass"] and out["features"]["pass"]
+                       and out["coverage_complete"] and all(c["caught"] for c in controls.values()))
+    log("    text: %d mismatches, %d questions with differing prompts | likelihood: %d rows, max diff %.2e, %d fail "
+        "| features: %d rows, min own corr %.6f, min margin %s, %d fail, %d near-ties | controls: %s"
+        % (out["text"]["n_mismatch"], len(tc["prompt_mismatch_questions"]), out["likelihood"]["rows_replayed"],
+           out["likelihood"]["max_diff"], out["likelihood"]["n_fail"], out["features"]["rows_replayed"],
+           out["features"]["min_corr_own"], out["features"]["margin_own_minus_best_sibling"]["min"],
+           out["features"]["n_fail"], out["features"]["near_ties"],
+           ", ".join("%s %s" % (k, "caught" if v["caught"] else "NOT CAUGHT") for k, v in controls.items())),
         flush=True)
-    return out
+    return out, {"corr_own": corr_own, "corr_best_sibling": corr_sib, "nll_replay": rep_nll}
 
 
 # ---------------------------------------------------------------------------------------------
 # driver
 # ---------------------------------------------------------------------------------------------
 
-def run(model_folder, data_dir, out_dir, device, datasets=DATASETS, model=None, model_id=None):
+def run(model_folder, data_dir, out_dir, device, datasets=DATASETS, model=None, tokenizer=None, model_id=None):
     import torch
     t0 = time.time()
     if model is None:
         import yaml
-        from transformers import AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, AutoTokenizer
         cfg = yaml.safe_load(open(os.path.join(HERE, "config.yaml")))
         model_id = next(x["id"] for x in cfg["models"] if x["folder"] == model_folder)
+        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, trust_remote_code=True).to(device)
     model.eval()
     os.makedirs(out_dir, exist_ok=True)
     report = {"model_folder": model_folder, "model_id": model_id, "check_version": CHECK_VERSION,
-              "thresholds": {"corr_min": CORR_MIN, "nll_tol": NLL_TOL, "tie_corr": TIE_CORR, "tie_nll": TIE_NLL},
+              "script_sha256": SCRIPT_SHA256,
+              "gpu": torch.cuda.get_device_name(0) if str(device).startswith("cuda") else "cpu",
+              "thresholds": {"corr_min": CORR_MIN, "nll_tol": NLL_TOL, "tie_corr": TIE_CORR,
+                             "nll_control_gap": NLL_CONTROL_GAP, "nll_shift": NLL_SHIFT},
               "cells": {}}
     for ds in datasets:
         print("  [%s/%s]" % (model_folder, ds), flush=True)
-        seq = torch.load(os.path.join(data_dir, model_folder, "%s_sequences_v1.pt" % ds), weights_only=False)
+        paths = {k: os.path.join(data_dir, model_folder, "%s_%s" % (ds, f)) for k, f in
+                 (("sequences", "sequences_v1.pt"), ("features", "phase2_features.npz"),
+                  ("likelihoods", "answer_nll.npz"))}
+        seq = torch.load(paths["sequences"], weights_only=False)
         man = build_manifest(seq)
-        feats = np.load(os.path.join(data_dir, model_folder, "%s_phase2_features.npz" % ds))
-        nf = np.load(os.path.join(data_dir, model_folder, "%s_answer_nll.npz" % ds))
+        feats = np.load(paths["features"])
+        peak = np.asarray(feats["static_max"], dtype=np.float32)
+        nf = np.load(paths["likelihoods"])
         nll_file = {k: nf[k] for k in ("prompt_id", "label", "n_tokens", "nll")}
-        fc = file_checks(man, feats["prompt_id"].astype(np.int64), feats["label"].astype(np.int64), nll_file)
-        print("    files: rows %s | ids %s labels %s token counts %s | identical answers within a question %s"
+        fc = file_checks(man, feats["prompt_id"].astype(np.int64), feats["label"].astype(np.int64), peak, nll_file)
+        print("    files: rows %s | ids %s labels %s token counts %s features %s likelihoods %s | empty %s | "
+              "identical answers within a question %s"
               % (fc["rows"], fc.get("question_ids_equal"), fc.get("labels_equal"), fc.get("token_counts_equal"),
+                 fc.get("features_ok"), fc.get("likelihoods_ok"), fc.get("empty_answers"),
                  fc.get("duplicate_answers_within_question")), flush=True)
-        cell = {"files": fc}
+        cell = {"inputs_sha256": {k: sha256_file(p) for k, p in paths.items()}, "files": fc}
         if fc["counts_equal"]:
-            cell["replay"] = check_cell(model, device, seq, man,
-                                        np.asarray(feats["static_max"], dtype=np.float32), nll_file["nll"])
+            cell["replay"], per_row = check_cell(model, tokenizer, device, seq, man, peak, nll_file["nll"])
+            np.savez_compressed(os.path.join(out_dir, "replay_%s_%s.npz" % (model_folder, ds)),
+                                prompt_id=man["prompt_id"], **per_row)
         cell["pass"] = bool(fc.get("pass") and cell.get("replay", {}).get("pass"))
         np.savez_compressed(os.path.join(out_dir, "manifest_%s_%s.npz" % (model_folder, ds)),
                             nll=nll_file["nll"], **man)
@@ -308,6 +488,11 @@ def run(model_folder, data_dir, out_dir, device, datasets=DATASETS, model=None, 
 
 MODELS = ("qwen-2.5-7b-instruct", "llama-3.1-8b")
 METHODS = ("perplexity", "ln_entropy", "lexical_similarity", "eigenscore")
+# the direction each harness method scores in (checked against methods/*.py by all three W2-E1 auditors)
+DIRECTION = {"perplexity": "higher mean answer NLL = hallucination",
+             "ln_entropy": "higher mean length-normalised NLL over the K answers = hallucination",
+             "lexical_similarity": "lower mean pairwise ROUGE-L = hallucination (similarity is negated)",
+             "eigenscore": "higher log-determinant of the answer-embedding covariance = hallucination"}
 # published Table 1 (paper.tex, tab:main), pooled AUROC x 100
 TABLE1 = {
     ("qwen-2.5-7b-instruct", "truthfulqa"): {"perplexity": 65.36, "ln_entropy": 59.61, "lexical_similarity": 58.44,
@@ -322,15 +507,28 @@ TABLE1 = {
 
 
 def summarize(out_dir, methods_dir):
-    verdict = {"part_a": {}, "part_b": [], "missing": []}
+    verdict = {"check_version": CHECK_VERSION, "script_sha256": SCRIPT_SHA256, "part_a": {}, "part_b": [],
+               "missing": [], "stale": []}
+    rows_of = {}
     for mf in MODELS:
         p = os.path.join(out_dir, "provenance_%s.json" % mf)
         if not os.path.exists(p):
             verdict["missing"].append(p)
             continue
         r = json.load(open(p))
-        for ds, cell in r["cells"].items():
-            verdict["part_a"]["%s/%s" % (mf, ds)] = bool(cell["pass"])
+        if r.get("complete") is not True or r.get("check_version") != CHECK_VERSION \
+                or r.get("script_sha256") != SCRIPT_SHA256:
+            verdict["stale"].append("%s (complete %s, version %s, script %s)"
+                                    % (p, r.get("complete"), r.get("check_version"),
+                                       "same" if r.get("script_sha256") == SCRIPT_SHA256 else "different"))
+            continue
+        for ds in DATASETS:
+            cell = r["cells"].get(ds)
+            if cell is None:
+                verdict["missing"].append("%s: cell %s" % (p, ds))
+                continue
+            verdict["part_a"]["%s/%s" % (mf, ds)] = bool(cell["pass"] and cell["replay"]["coverage_complete"])
+            rows_of[(mf, ds)] = cell["files"]["rows"]["sequences"]
     for (mf, ds), row in TABLE1.items():
         for me, pub in row.items():
             p = os.path.join(methods_dir, "%s_%s_%s.json" % (me, mf, ds))
@@ -338,38 +536,51 @@ def summarize(out_dir, methods_dir):
                 verdict["missing"].append(p)
                 continue
             r = json.load(open(p))
+            if (r.get("method"), r.get("model_folder"), r.get("dataset")) != (me, mf, ds) or \
+                    ((mf, ds) in rows_of and r.get("n_beams") != rows_of[(mf, ds)]):
+                verdict["stale"].append("%s (describes %s/%s/%s, %s rows)" % (p, r.get("method"), r.get("model_folder"),
+                                                                             r.get("dataset"), r.get("n_beams")))
+                continue
             q = r["protocols"]["question"]
-            ours = 100 * q["pooled_auroc_mean"]
+            ours, sd = 100 * q["pooled_auroc_mean"], 100 * q["pooled_auroc_std"]
+            diff = ours - pub
             verdict["part_b"].append({"model": mf, "dataset": ds, "method": me, "granularity": r["granularity"],
-                                      "published": pub, "harness": round(ours, 2),
-                                      "harness_std": round(100 * q["pooled_auroc_std"], 2),
-                                      "difference": round(ours - pub, 2),
-                                      "reproduced": bool(abs(ours - pub) <= 2.0),
-                                      "matches_flipped": bool(abs(100 - ours - pub) <= 2.0 < abs(ours - pub))})
+                                      "direction": DIRECTION[me], "published": pub, "harness": round(ours, 2),
+                                      "harness_std": round(sd, 2), "difference": round(diff, 2),
+                                      "reproduced": bool(abs(diff) <= 2.0),
+                                      "matches_flipped": bool(abs(100 - ours - pub) <= 2.0 < abs(diff)),
+                                      "near_miss": bool(2.0 < abs(diff) <= 2.0 + sd)})
     fails = [k for k, v in verdict["part_a"].items() if not v]
     if fails:
         verdict["verdict"] = "FAIL"
-    elif len(verdict["part_a"]) == 4 and len(verdict["part_b"]) == 16 and not verdict["missing"]:
+    elif len(verdict["part_a"]) == 4 and len(verdict["part_b"]) == 16 and not verdict["missing"] \
+            and not verdict["stale"]:
         verdict["verdict"] = "PASS"
     else:
         verdict["verdict"] = "INCOMPLETE"
     verdict["table1_reproduced"] = "%d of %d" % (sum(x["reproduced"] for x in verdict["part_b"]), len(verdict["part_b"]))
     verdict["table1_matches_only_flipped"] = int(sum(x["matches_flipped"] for x in verdict["part_b"]))
-    print("  PART A (provenance): " + ", ".join("%s %s" % (k, "PASS" if v else "FAIL")
-                                                for k, v in verdict["part_a"].items()))
+    verdict["table1_near_miss"] = int(sum(x["near_miss"] and not x["matches_flipped"] for x in verdict["part_b"]))
+    print("  PART A (provenance, check version %d): " % CHECK_VERSION
+          + ", ".join("%s %s" % (k, "PASS" if v else "FAIL") for k, v in verdict["part_a"].items()))
     print("  PART B (Table 1 label-free rows, pooled AUROC x 100, question split, mean over 5 seeds)")
-    print("    %-22s %-11s %-19s %-9s %9s %9s %8s  %s" % ("model", "dataset", "method", "unit", "published",
-                                                         "harness", "diff", "status"))
+    print("    %-22s %-11s %-19s %-9s %9s %9s %6s %8s  %s" % ("model", "dataset", "method", "unit", "published",
+                                                              "harness", "sd", "diff", "status"))
     for x in verdict["part_b"]:
-        st = "reproduced" if x["reproduced"] else ("matches 100 - harness (direction flipped)"
-                                                   if x["matches_flipped"] else "not reproduced")
-        print("    %-22s %-11s %-19s %-9s %9.2f %9.2f %+8.2f  %s"
+        st = "reproduced" if x["reproduced"] else ("matches 100 - harness (direction flipped)" if x["matches_flipped"]
+                                                   else "not reproduced (within one seed s.d. of 2.00)"
+                                                   if x["near_miss"] else "not reproduced")
+        print("    %-22s %-11s %-19s %-9s %9.2f %9.2f %6.2f %+8.2f  %s"
               % (x["model"], x["dataset"], x["method"], x["granularity"], x["published"], x["harness"],
-                 x["difference"], st))
+                 x["harness_std"], x["difference"], st))
     for m in verdict["missing"]:
         print("    MISSING %s" % m)
-    print("  W2-E1 VERDICT: %s  (Table 1 reproduced: %s; %d more match only with the direction flipped)"
-          % (verdict["verdict"], verdict["table1_reproduced"], verdict["table1_matches_only_flipped"]))
+    for m in verdict["stale"]:
+        print("    STALE %s" % m)
+    print("  W2-E1 VERDICT: %s  (Table 1 reproduced: %s; %d more match only with the direction flipped; "
+          "%d more miss by less than one seed s.d.)"
+          % (verdict["verdict"], verdict["table1_reproduced"], verdict["table1_matches_only_flipped"],
+             verdict["table1_near_miss"]))
     verdict["complete"] = True
     dst = os.path.join(out_dir, "w2e1_verdict.json")
     with open(dst + ".tmp", "w") as f:
@@ -379,8 +590,16 @@ def summarize(out_dir, methods_dir):
 
 
 # ---------------------------------------------------------------------------------------------
-# self-test: a tiny random model writes its own "stored" files; the check must pass on them and fail on a swap
+# self-test: a tiny random model writes its own "stored" files; the check must pass on them and fail on each
+# kind of corruption
 # ---------------------------------------------------------------------------------------------
+
+class _TinyTokenizer:
+    """Decodes ids the way 39 wrote decoded_text: special tokens (id 0) dropped, then strip()."""
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(" w%d" % i for i in ids if not (skip_special_tokens and i == 0))
+
 
 def self_test():
     import tempfile
@@ -391,6 +610,7 @@ def self_test():
                                          num_attention_heads=4, num_key_value_heads=4,
                                          max_position_embeddings=128)).float()
     model.eval()
+    tok = _TinyTokenizer()
     rng = np.random.default_rng(0)
     tmp = tempfile.mkdtemp()
     mf = "tiny"
@@ -398,21 +618,28 @@ def self_test():
     for ds in DATASETS:
         n_q, K = 20, 10
         pid = np.repeat(np.arange(n_q) * 3 + 1, K)
-        ids, pls, y, peaks, nlls = [], [], [], [], []
+        ids, pls, y, peaks, texts = [], [], [], [], []
         for q in range(n_q):
             prompt = rng.integers(1, 64, size=6).tolist()
             dup = rng.integers(1, 64, size=4).tolist()
             for k in range(K):
-                ans = dup if k in (0, 1) else rng.integers(1, 64, size=int(rng.integers(0 if k == 9 else 2, 7))).tolist()
+                # beams 1-2 identical; an empty answer at beam 0 of question 0 (the case Gemini flagged) and at
+                # beam 9 elsewhere
+                if (q == 0 and k == 0) or k == 9:
+                    ans = []
+                elif k in (1, 2):
+                    ans = dup
+                else:
+                    ans = rng.integers(1, 64, size=int(rng.integers(2, 7))).tolist()
                 ids.append(torch.tensor(prompt + ans))
                 pls.append(len(prompt))
+                texts.append(tok.decode(ans, skip_special_tokens=True).strip())
                 y.append(int(q % 4 == 0 or rng.uniform() < 0.4))
                 got = replay_answer(model, prompt + ans, len(prompt), "cpu")
-                peaks.append(np.zeros((9, 32), np.float32) if got is None else got[0])
-                nlls.append(np.nan if got is None else got[1])
+                peaks.append(np.zeros((9, 32), np.float32) if got is None else got)
         y = np.asarray(y)
         seq_d = {"input_ids": ids, "prompt_len": pls, "prompt_id": pid.tolist(), "all_hallucination_flag": y.tolist(),
-                 "decoded_text": ["x"] * len(y)}
+                 "decoded_text": texts}
         torch.save(seq_d, os.path.join(tmp, mf, "%s_sequences_v1.pt" % ds))
         nlls = replay_nll_batched(model, seq_d, pid, np.unique(pid), "cpu")    # as 94 wrote them
         np.savez_compressed(os.path.join(tmp, mf, "%s_phase2_features.npz" % ds),
@@ -420,74 +647,130 @@ def self_test():
         np.savez_compressed(os.path.join(tmp, mf, "%s_answer_nll.npz" % ds), nll=np.asarray(nlls),
                             n_tokens=np.asarray([len(i) - p for i, p in zip(ids, pls)]), prompt_id=pid, label=y,
                             model_id=np.array("tiny"))
-    rep = run(mf, tmp, os.path.join(tmp, "out"), "cpu", model=model, model_id="tiny")
-    assert rep["pass"] and rep["complete"], json.dumps(rep, default=float)[:2000]
+
+    def go(name):
+        return run(mf, tmp, os.path.join(tmp, name), "cpu", model=model, tokenizer=tok, model_id="tiny")
+
+    def path(ds, f):
+        return os.path.join(tmp, mf, "%s_%s" % (ds, f))
+
+    rep = go("out")
+    assert rep["pass"] and rep["complete"], json.dumps(rep, default=float)[:3000]
     c = rep["cells"]["truthfulqa"]
-    assert c["files"]["duplicate_answers_within_question"] >= 20 and c["replay"]["empty_answers_skipped"] >= 1
-    assert c["replay"]["swap_control"]["caught"]
-    print("  [PASS] files written by the model itself pass every check; identical and empty answers are handled")
+    assert c["files"]["duplicate_answers_within_question"] >= 20 and c["files"]["empty_answers"] == 21
+    assert c["replay"]["coverage_complete"] and c["replay"]["features"]["rows_replayed"] == 200 - 21
+    assert all(x["caught"] for x in c["replay"]["controls"].values()), c["replay"]["controls"]
+    print("  [PASS] files written by the model itself pass on every row; identical answers and empty answers "
+          "(including at beam 0) are handled; all four in-run controls are caught")
 
-    # a real corruption: swap two differing siblings in the stored features file; the cell must fail
-    d = dict(np.load(os.path.join(tmp, mf, "truthfulqa_phase2_features.npz")))
-    man = build_manifest(torch.load(os.path.join(tmp, mf, "truthfulqa_sequences_v1.pt"), weights_only=False))
-    chosen = pick_questions(man["label"], man["prompt_id"])
-    rows = np.flatnonzero(man["prompt_id"] == chosen[0])
-    a, b = rows[2], rows[3]
-    d["static_max"][[a, b]] = d["static_max"][[b, a]]
-    np.savez_compressed(os.path.join(tmp, mf, "truthfulqa_phase2_features.npz"), **d)
-    rep2 = run(mf, tmp, os.path.join(tmp, "out2"), "cpu", model=model, model_id="tiny")
-    assert not rep2["cells"]["truthfulqa"]["pass"] and rep2["cells"]["tydiqa_gp"]["pass"]
-    print("  [PASS] two siblings swapped in the stored features file are caught")
+    def corrupt_and_expect_fail(fname, edit, what, ds="truthfulqa"):
+        p = path(ds, fname)
+        if fname.endswith(".pt"):
+            orig = torch.load(p, weights_only=False)
+            new = edit({k: (list(v) if isinstance(v, list) else v) for k, v in orig.items()})
+            torch.save(new, p)
+        else:
+            orig = dict(np.load(p))
+            new = edit({k: v.copy() for k, v in orig.items()})
+            np.savez_compressed(p, **new)
+        r = go("out_" + what.replace(" ", "_"))
+        if fname.endswith(".pt"):
+            torch.save(orig, p)
+        else:
+            np.savez_compressed(p, **orig)
+        other = [d for d in DATASETS if d != ds][0]
+        assert not r["cells"][ds]["pass"] and r["cells"][other]["pass"], what
+        print("  [PASS] caught: %s" % what)
+        return r
 
-    # restore the features file, then swap two siblings in the likelihood file instead
-    d["static_max"][[a, b]] = d["static_max"][[b, a]]
-    np.savez_compressed(os.path.join(tmp, mf, "truthfulqa_phase2_features.npz"), **d)
-    dn = dict(np.load(os.path.join(tmp, mf, "truthfulqa_answer_nll.npz")))
-    v = dn["nll"]
-    pair = max(((abs(v[i] - v[j]), i, j) for i in rows for j in rows
-                if i < j and np.isfinite(v[i]) and np.isfinite(v[j]) and man["key"][i] != man["key"][j]))
-    assert pair[0] > 2 * NLL_TOL, pair
-    dn["nll"] = v.copy()
-    dn["nll"][[pair[1], pair[2]]] = v[[pair[2], pair[1]]]
-    np.savez_compressed(os.path.join(tmp, mf, "truthfulqa_answer_nll.npz"), **dn)
-    rep_n = run(mf, tmp, os.path.join(tmp, "out_nll"), "cpu", model=model, model_id="tiny")
-    assert not rep_n["cells"]["truthfulqa"]["pass"]
-    dn["nll"] = v
-    np.savez_compressed(os.path.join(tmp, mf, "truthfulqa_answer_nll.npz"), **dn)
-    print("  [PASS] two siblings swapped in the stored likelihood file are caught")
+    man = build_manifest(torch.load(path("truthfulqa", "sequences_v1.pt"), weights_only=False))
+    rows = np.flatnonzero(man["prompt_id"] == man["prompt_id"][30])
+    a, b = rows[3], rows[4]
 
-    # a metadata corruption: one label flipped in the likelihood file
-    d = dict(np.load(os.path.join(tmp, mf, "tydiqa_gp_answer_nll.npz")))
-    d["label"] = d["label"].copy()
-    d["label"][5] = 1 - d["label"][5]
-    np.savez_compressed(os.path.join(tmp, mf, "tydiqa_gp_answer_nll.npz"), **d)
-    rep3 = run(mf, tmp, os.path.join(tmp, "out3"), "cpu", model=model, model_id="tiny")
-    assert not rep3["cells"]["tydiqa_gp"]["files"]["labels_equal"] and not rep3["cells"]["tydiqa_gp"]["pass"]
-    print("  [PASS] a label that disagrees between files is caught")
+    def swap_feat(d):
+        d["static_max"][[a, b]] = d["static_max"][[b, a]]
+        return d
+    corrupt_and_expect_fail("phase2_features.npz", swap_feat, "two siblings swapped in the features file")
+
+    def swap_nll(d):
+        d["nll"][[a, b]] = d["nll"][[b, a]]
+        return d
+    corrupt_and_expect_fail("answer_nll.npz", swap_nll, "two siblings swapped in the likelihood file")
+
+    def shift_nll(d):
+        d["nll"][a] += NLL_SHIFT
+        return d
+    corrupt_and_expect_fail("answer_nll.npz", shift_nll, "one likelihood shifted by 5e-4 nats")
+
+    def swap_text(d):
+        t = list(d["decoded_text"])
+        t[a], t[b] = t[b], t[a]
+        d["decoded_text"] = t
+        return d
+    r = corrupt_and_expect_fail("sequences_v1.pt", swap_text, "two siblings' texts swapped in the sequences file")
+    assert r["cells"]["truthfulqa"]["replay"]["text"]["n_mismatch"] == 2
+
+    def bad_prompt(d):
+        ids = list(d["input_ids"])
+        x = ids[a].clone()
+        x[0] = (int(x[0]) % 63) + 1
+        ids[a] = x
+        d["input_ids"] = ids
+        return d
+    r = corrupt_and_expect_fail("sequences_v1.pt", bad_prompt, "one answer with a different prompt")
+    assert r["cells"]["truthfulqa"]["replay"]["text"]["prompt_mismatch_questions"]
+
+    def flip_label(d):
+        d["label"][5] = 1 - d["label"][5]
+        return d
+    r = corrupt_and_expect_fail("answer_nll.npz", flip_label, "a label that disagrees between files", ds="tydiqa_gp")
+    assert not r["cells"]["tydiqa_gp"]["files"]["labels_equal"]
+
+    def nan_feat(d):
+        d["static_max"][a, 0, 0] = np.nan
+        return d
+    corrupt_and_expect_fail("phase2_features.npz", nan_feat, "a non-finite feature value")
+
     assert answer_key([1, 2], [3]) != answer_key([1], [2, 3])
     print("  [PASS] keys are length-delimited: the prompt/answer boundary is part of the key")
 
-    # the verdict: incomplete without method results, PASS with all of them, FAIL when a cell failed
+    # the verdict: INCOMPLETE without method results, PASS with all, FAIL when a cell failed, INCOMPLETE when a
+    # report is from another version or a method file describes the wrong cell
     out, meth = os.path.join(tmp, "sum"), os.path.join(tmp, "methods")
     os.makedirs(out)
     os.makedirs(meth)
-    for mf2 in MODELS:
-        with open(os.path.join(out, "provenance_%s.json" % mf2), "w") as f:
-            json.dump({"cells": {ds: {"pass": True} for ds in DATASETS}}, f)
+
+    def write_reports(pass_llama_tqa=True, version=CHECK_VERSION):
+        for mf2 in MODELS:
+            cells = {ds: {"pass": not (mf2 == "llama-3.1-8b" and ds == "truthfulqa" and not pass_llama_tqa),
+                          "replay": {"coverage_complete": True}, "files": {"rows": {"sequences": 100}}}
+                     for ds in DATASETS}
+            with open(os.path.join(out, "provenance_%s.json" % mf2), "w") as f:
+                json.dump({"cells": cells, "complete": True, "check_version": version,
+                           "script_sha256": SCRIPT_SHA256}, f)
+    write_reports()
     assert summarize(out, meth)["verdict"] == "INCOMPLETE"
     for (mf2, ds), row in TABLE1.items():
         for me, pub in row.items():
             with open(os.path.join(meth, "%s_%s_%s.json" % (me, mf2, ds)), "w") as f:
-                json.dump({"granularity": "beam", "protocols": {"question": {
-                    "pooled_auroc_mean": (pub + (0.5 if me != "perplexity" else 9.0)) / 100,
-                    "pooled_auroc_std": 0.01}}}, f)
+                json.dump({"method": me, "model_folder": mf2, "dataset": ds, "n_beams": 100, "granularity": "beam",
+                           "protocols": {"question": {"pooled_auroc_mean": (pub + (0.5 if me != "perplexity" else 9.0))
+                                                      / 100, "pooled_auroc_std": 0.01}}}, f)
     v = summarize(out, meth)
     assert v["verdict"] == "PASS" and v["table1_reproduced"] == "12 of 16", v["table1_reproduced"]
     assert v["table1_matches_only_flipped"] == 0
-    with open(os.path.join(out, "provenance_llama-3.1-8b.json"), "w") as f:
-        json.dump({"cells": {"truthfulqa": {"pass": False}, "tydiqa_gp": {"pass": True}}}, f)
+    write_reports(pass_llama_tqa=False)
     assert summarize(out, meth)["verdict"] == "FAIL"
-    print("  [PASS] the W2-E1 verdict is INCOMPLETE, PASS and FAIL in the right cases")
+    write_reports(version=2)
+    assert summarize(out, meth)["verdict"] == "INCOMPLETE"
+    write_reports()
+    p = os.path.join(meth, "eigenscore_llama-3.1-8b_tydiqa_gp.json")
+    d = json.load(open(p))
+    d["dataset"] = "truthfulqa"
+    json.dump(d, open(p, "w"))
+    assert summarize(out, meth)["verdict"] == "INCOMPLETE"
+    print("  [PASS] the W2-E1 verdict is INCOMPLETE, PASS and FAIL in the right cases, and rejects reports from "
+          "another check version and method files that describe another cell")
     print("\n  ALL PASS")
     return True
 
