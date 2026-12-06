@@ -141,19 +141,9 @@ def build_manifest(seq):
             "n_tokens": ntok}
 
 
-def decode_variants(tokenizer, answer_ids):
-    """The answer text as 39 wrote it: decode(skip_special_tokens=True).strip(). transformers changed the default
-    of clean_up_tokenization_spaces between versions, so both settings are tried; either may reproduce the file."""
-    out = []
-    for cu in (None, False, True):
-        try:
-            kw = {} if cu is None else {"clean_up_tokenization_spaces": cu}
-            t = tokenizer.decode(answer_ids, skip_special_tokens=True, **kw).strip()
-        except TypeError:
-            continue
-        if t not in out:
-            out.append(t)
-    return out
+def decode_answer(tokenizer, answer_ids):
+    """The answer text exactly as 39 wrote decoded_text: decode(skip_special_tokens=True).strip()."""
+    return tokenizer.decode(answer_ids, skip_special_tokens=True).strip()
 
 
 def text_checks(seq, tokenizer, texts=None):
@@ -168,12 +158,12 @@ def text_checks(seq, tokenizer, texts=None):
     for i in range(len(pid)):
         ids = ids_of(seq["input_ids"][i])
         pl = int(seq["prompt_len"][i])
-        got = decode_variants(tokenizer, ids[pl:].tolist())
-        if texts[i] not in got:
+        got = decode_answer(tokenizer, ids[pl:].tolist())
+        if got != texts[i]:
             bad_text.append(i)
-            ws_only += any(" ".join(g.split()) == " ".join(texts[i].split()) for g in got)
+            ws_only += " ".join(got.split()) == " ".join(texts[i].split())
             if len(examples) < 5:
-                examples.append({"row": i, "stored": texts[i][:120], "decoded": got[0][:120]})
+                examples.append({"row": i, "stored": texts[i][:120], "decoded": got[:120]})
         p = prompts.setdefault(int(pid[i]), ids[:pl])
         if len(p) != pl or not np.array_equal(p, ids[:pl]):
             bad_prompt.add(int(pid[i]))
