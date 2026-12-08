@@ -12,7 +12,11 @@
 #           prov       2 GPU jobs: 97 check version 3 on nq_open -> results/provenance_v3_nq/ (needs nll)
 #   wave 3  null / full  (99; added when 99 is built)
 #
-# RUN FROM A PLAIN NEWTON LOGIN SHELL: no conda env active, not inside srun/salloc. This script runs no Python.
+# Stokes (CPU stages: fetch, survey, and 99 later): same filesystem, separate scheduler. From a Stokes login
+# shell: EXCLUDE= bash submit_w2e2.sh survey
+# Newton jobs held by AssocGrpCPUMinutesLimit: CPUS=2 lowers the CPU-minutes each job requests.
+#
+# RUN FROM A PLAIN LOGIN SHELL (Newton or Stokes, as above): no conda env active, not inside srun/salloc. This script runs no Python.
 
 set -euo pipefail
 
@@ -32,7 +36,8 @@ esac
 HD_REPO="${HD_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 PART="${PART:-highgpu}"
 CPU_PART="${CPU_PART:-normal}"
-EXCLUDE="${EXCLUDE:-evc103}"
+EXCLUDE="${EXCLUDE-evc103}"     # EXCLUDE= (empty) on Stokes: evc103 is a Newton node
+CPUS="${CPUS:-8}"
 mkdir -p "$HD_REPO/slurm_logs" "$HD_REPO/results/incremental_value" "$HD_REPO/results/provenance_v3_nq"
 for f in 94_answer_nll.py 97_provenance_check.py 98_text_evidence.py; do
     [ -f "$HD_REPO/$f" ] || { echo "ERROR: $f missing -- git pull?" >&2; exit 1; }
@@ -60,7 +65,7 @@ queue() {   # name gpu(0|1) mem time out need download(0|1) -- script args...
         echo "  $name: would queue ($kind, mem $mem, $tm): $*"; return
     fi
     local jid
-    if ! jid=$(sbatch --parsable -p "$part" $gres --mem="$mem" --cpus-per-task=8 --time="$tm" \
+    if ! jid=$(sbatch --parsable -p "$part" $gres --mem="$mem" --cpus-per-task="$CPUS" --time="$tm" \
             --job-name="$name" ${EXCLUDE:+--exclude=$EXCLUDE} \
             --export=ALL,HD_REPO="$HD_REPO",ENV_NAME=hal-det,ALLOW_DOWNLOAD="$dl" \
             "$HD_REPO/slurm/rebuttal_stage.slurm" "$@" 2>&1); then
