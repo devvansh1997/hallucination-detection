@@ -254,6 +254,8 @@ def run_reader(questions, passages, device, batch=32):
                     windows.append((st[k], en[k], ctx, enc["offset_mapping"][w]))
             cs, ce, sc, mg = reader_result(windows)
             out.append((p[cs:ce], sc, mg))
+            if len(out) % 50 == 0:
+                print("    reader: %d of %d questions" % (len(out), len(questions)), flush=True)
     return out
 
 
@@ -280,6 +282,8 @@ def run_nli(pairs, device, batch=16):
                 probs.append(torch.softmax(model(**part).logits.float(), dim=-1).cpu().numpy())
             pr = np.concatenate(probs)
             out[i] = pr[:, ie].max(), pr[:, ic].max()
+            if (i + 1) % 250 == 0:
+                print("    nli: %d of %d pairs" % (i + 1, len(pairs)), flush=True)
     return out
 
 
@@ -368,6 +372,9 @@ def run(model_folder, dataset, data_dir, device, force):
     import yaml
     from transformers import AutoTokenizer
     s97, s92 = _load("s97", "97_provenance_check.py"), _load("s92", "92_text_and_forest.py")
+    threads = int(os.environ.get("SLURM_CPUS_PER_TASK") or 0)
+    if threads > 0:
+        torch.set_num_threads(threads)
     path = out_path(data_dir, model_folder, dataset)
     if os.path.exists(path) and not force:
         raise SystemExit("%s exists; pass --force to rebuild it" % path)

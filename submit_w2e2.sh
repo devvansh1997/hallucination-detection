@@ -13,7 +13,7 @@
 #   wave 3  null / full  (99; added when 99 is built)
 #
 # Stokes (CPU stages: fetch, survey, and 99 later): same filesystem, separate scheduler. From a Stokes login
-# shell: EXCLUDE= bash submit_w2e2.sh survey
+# shell: EXCLUDE= bash submit_w2e2.sh survey     (evidence on Stokes: EXCLUDE= EVID_CPU=1 CPUS=32 bash submit_w2e2.sh evidence)
 # Newton jobs held by AssocGrpCPUMinutesLimit: CPUS=2 lowers the CPU-minutes each job requests.
 #
 # RUN FROM A PLAIN LOGIN SHELL (Newton or Stokes, as above): no conda env active, not inside srun/salloc. This script runs no Python.
@@ -87,11 +87,19 @@ nll)
               94_answer_nll.py --dataset nq_open --model_folder "$MO"
     done ;;
 evidence)
+    # EVID_CPU=1: run on CPU (Stokes has no GPUs). TyDiQA-GP's NLI dominates: hours on CPU, minutes on GPU.
     for MO in $MODELS; do
         for DS in truthfulqa nq_open tydiqa_gp; do
-            queue "ev-${MO:0:4}-${DS:0:4}" 1 64G 02:00:00 "$DATA_DIR/$MO/${DS}_text_evidence.npz" \
-                  "$DATA_DIR/$MO/${DS}_sequences_v1.pt" 0 \
-                  98_text_evidence.py --model_folder "$MO" --dataset "$DS"
+            if [ "${EVID_CPU:-0}" = "1" ]; then
+                tm=03:00:00; [ "$DS" = "tydiqa_gp" ] && tm=12:00:00
+                queue "ev-${MO:0:4}-${DS:0:4}" 0 64G "$tm" "$DATA_DIR/$MO/${DS}_text_evidence.npz" \
+                      "$DATA_DIR/$MO/${DS}_sequences_v1.pt" 0 \
+                      98_text_evidence.py --model_folder "$MO" --dataset "$DS" --device cpu
+            else
+                queue "ev-${MO:0:4}-${DS:0:4}" 1 64G 02:00:00 "$DATA_DIR/$MO/${DS}_text_evidence.npz" \
+                      "$DATA_DIR/$MO/${DS}_sequences_v1.pt" 0 \
+                      98_text_evidence.py --model_folder "$MO" --dataset "$DS"
+            fi
         done
     done ;;
 prov)
