@@ -11,11 +11,10 @@
 #   wave 2  evidence   6 GPU jobs: 98 text evidence, one per cell (needs fetch)
 #           prov       2 GPU jobs: 97 check version 3 on nq_open -> results/provenance_v3_nq/ (needs nll)
 #   wave 3  timing     1 CPU job: 99 --null on one seed of LLaMA TruthfulQA (sizes the time limits)
-#           null       6 CPU jobs: 99 --null, the section 7.0 pilot (nq_open only once its prov report exists)
-#   wave 4  margin     1 CPU job: 99 --fix-margin (once every gate cell's null pilot exists; fixes m, commit it)
-#   wave 5  full       6 CPU jobs: 99, every reader (needs margin.json and the cell's null pilot)
-#           summary    1 CPU job: 99 --summarize (dataset, regime and storyline gate)
-# 99 runs on Stokes: EXCLUDE= bash submit_w2e2.sh null   (CPU only; Stokes has the larger CPU budget)
+#           full       6 CPU jobs: 99, every reader + its own permutation control (nq_open once its prov report exists)
+#   wave 4  summary    1 CPU job: 99 --summarize (every cell's contrasts in one table; no labels)
+#   (parked) null / margin: the section 7.0 pilot and fixed m; not part of the current flow.
+# 99 runs on Stokes: EXCLUDE= CPUS=32 bash submit_w2e2.sh full   (CPU only; Stokes has the larger CPU budget)
 #
 # Stokes (CPU stages: fetch, survey, and 99 later): same filesystem, separate scheduler. From a Stokes login
 # shell: EXCLUDE= bash submit_w2e2.sh survey     (evidence on Stokes: EXCLUDE= EVID_CPU=1 CPUS=32 bash submit_w2e2.sh evidence)
@@ -129,8 +128,6 @@ null|full)
                 queue "ivn-${MO:0:4}-${DS:0:4}" 0 "$mem" "${IV_TIME:-48:00:00}" "$IV/null_${MO}_${DS}.json" "$need" 0 \
                       99_incremental_value.py --null --model_folder "$MO" --dataset "$DS"
             else
-                [ -f "$IV/margin.json" ] || { echo "  full: NOT READY (margin.json missing; run the margin stage)"; break 2; }
-                [ -f "$IV/null_${MO}_${DS}.json" ] || need="$IV/null_${MO}_${DS}.json"
                 queue "ivf-${MO:0:4}-${DS:0:4}" 0 "$mem" "${IV_TIME:-72:00:00}" "$IV/iv_${MO}_${DS}.json" "$need" 0 \
                       99_incremental_value.py --model_folder "$MO" --dataset "$DS"
             fi

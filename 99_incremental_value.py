@@ -6,11 +6,11 @@ Design: docs/wave2/W2-E2_design.md, version 3. Section numbers below refer to it
 Modes (each CPU; one job per cell):
   --null        section 7.0 null pilot: B, and the B+H stack with H permuted within each question
                 (20 draws per seed). The real H never enters a fit. Writes null_<model>_<ds>.json/.npz.
-  --fix-margin  reads every gate cell's null pilot and fixes the margin m (2.0 or 3.0) in margin.json.
-                Refuses to overwrite an existing margin.json.
-  (default)     the full run: every reader of section 5, outcomes of section 6, the cell outcome of
-                section 7.1 at the fixed m, the permutation control (reused from the null pilot).
-  --summarize   dataset, regime and storyline-gate outcomes (sections 7.2-7.4) over every cell.
+  --fix-margin  (parked) fixes a margin m from null pilots; not part of the current flow.
+  (default)     the full run: every reader of section 5, the contrasts of section 6 with their CIs, and
+                the permutation control (drawn here, or reused from a matching null pilot). No margin and
+                no outcome labels: those are interpreted after the numbers are in.
+  --summarize   every finished cell's contrasts in one table (summary.json).
   --self-test   synthetic data only.
 
 Scores are hallucination scores: higher = more likely wrong (label 1). Within-question AUROC counts
@@ -829,27 +829,27 @@ def run_real(model_folder, dataset, data_dir, out_dir, mode, seeds=None):
     c = canonical()
     os.makedirs(out_dir, exist_ok=True)
     P = cell_paths(model_folder, dataset, out_dir)
-    if mode == "full":
-        mpath = os.path.join(out_dir, "margin.json")
-        if not os.path.exists(mpath):
-            raise SystemExit("margin.json missing: run --null on every gate cell, then --fix-margin")
-        margin = json.load(open(mpath))["m"]
     D, dig = load_cell(model_folder, dataset, data_dir, with_windows=(mode == "full"))
     print("[%s/%s] %s mode | %d answers | %d questions | loaded in %.0fs" % (
         model_folder, dataset, mode, len(D["y"]), len(np.unique(D["pid"])), time.time() - t0), flush=True)
     n_jobs = max(1, min(N_PERM, int(os.environ.get("SLURM_CPUS_PER_TASK") or 1) // 2))
     cfg = {"canonical": c, "seeds": seeds or c["seeds"], "n_boot": N_BOOT, "n_perm": N_PERM, "n_jobs": n_jobs}
-    if mode == "full":          # the permutation control is the null pilot's (section 8): reused, not redrawn
+    null = None
+    if mode == "full" and os.path.exists(P["null"] + ".json"):     # reuse a matching null pilot's control
         null = json.load(open(P["null"] + ".json"))
-        if null["seeds"] != list(cfg["seeds"]):
-            raise SystemExit("the null pilot ran other seeds")
-        cfg["n_perm"] = 0
+        if null["seeds"] == list(cfg["seeds"]) and null["inputs_sha256"] == dig:
+            cfg["n_perm"] = 0
+        else:
+            null = None
     res = run_cell(D, cfg, mode, log=lambda s: print(s, flush=True))
     if mode == "full":
-        res["control"] = null["control"]
-        res["control"]["source"] = "null pilot (%s.json)" % os.path.basename(P["null"])
+        if null is not None:
+            res["control"] = null["control"]
+            res["control"]["source"] = "null pilot (%s.json)" % os.path.basename(P["null"])
+        else:
+            res["control"]["source"] = "drawn in this run"
         obs = res["contrasts"]["BH_minus_B"]["delta"]
-        dl = np.asarray(null["control"]["deltas"])
+        dl = np.asarray(res["control"]["deltas"])
         res["control"]["p_value"] = float((1 + np.sum(dl >= obs)) / (1 + len(dl)))
     sc = res.pop("_scores")
     base = {"model_folder": model_folder, "dataset": dataset, "mode": mode, "script_sha256": SCRIPT_SHA256,
@@ -860,15 +860,12 @@ def run_real(model_folder, dataset, data_dir, out_dir, mode, seeds=None):
         print("wrote %s.json | null median half-width %.2f pts | median perm delta %+.2f"
               % (P["null"], res["control"]["median_half90"], res["control"]["median_delta"]), flush=True)
         return
-    res["margin"] = margin
-    bh = res["contrasts"]["BH_minus_B"]
-    res["outcome"] = cell_outcome(bh, margin)
-    res["contradiction"] = contradiction(res["outcome"], res["contrasts"]["boostBH_minus_boostB"], margin)
     np.savez_compressed(P["iv"] + "_predictions.npz", key=D["key"],
                         **{"%s__seed%d" % (a, sd): v for sd, S in zip(cfg["seeds"], sc["S"]) for a, v in S.items()})
     json.dump(dict(base, **res, complete=True), open(P["iv"] + ".json", "w"), indent=1)
-    print("wrote %s.json | B+H - B %+.2f [90%%: %+.2f, %+.2f] -> %s (m = %.1f)"
-          % (P["iv"], bh["delta"], bh["ci90"][0], bh["ci90"][1], res["outcome"], margin), flush=True)
+    bh = res["contrasts"]["BH_minus_B"]
+    print("wrote %s.json | B+H - B %+.2f [90%%: %+.2f, %+.2f] | perm p %.3f"
+          % (P["iv"], bh["delta"], bh["ci90"][0], bh["ci90"][1], res["control"]["p_value"]), flush=True)
 
 
 def gate_cells(out_dir):
@@ -903,25 +900,27 @@ def fix_margin(out_dir):
 
 
 def summarize(out_dir):
-    gc = gate_cells(out_dir)
-    cells = {}
+    """Every finished cell's contrasts, side by side. No margin, no labels: interpretation comes after
+    looking at the numbers (the decision helpers above stay available for that)."""
+    rows = {}
+    print("%-22s %-10s %6s  %-26s %-26s %-26s %6s  %s" % ("model", "dataset", "B", "B+H - B [90%]",
+          "boost B+H - boost B", "H - B", "perm p", "C_H per seed"))
+    f = lambda x: "%+.2f [%+.2f, %+.2f]" % (x["delta"], x["ci90"][0], x["ci90"][1])
     for mo in MODELS:
         for ds in DATASETS:
             p = cell_paths(mo, ds, out_dir)["iv"] + ".json"
-            if os.path.exists(p):
-                d = json.load(open(p))
-                cells[(mo, ds)] = {"outcome": d["outcome"], "contradiction": d["contradiction"]}
-                bh = d["contrasts"]["BH_minus_B"]
-                print("%-22s %-10s B %.2f  B+H %+.2f [%+.2f, %+.2f] half %.2f -> %-13s%s" % (
-                    mo, ds, d["readers"]["B"]["within"], bh["delta"], bh["ci90"][0], bh["ci90"][1], bh["half90"],
-                    d["outcome"], "  CONTRADICTION" if d["contradiction"] else ""))
-    missing = [list(k) for k in gc if k not in cells]
-    g = storyline_gate(cells, gc)
-    g["missing_gate_cells"] = missing
-    if missing:
-        g["gate"] = "INCOMPLETE"
-    json.dump(g, open(os.path.join(out_dir, "gate.json"), "w"), indent=1)
-    print(json.dumps(g, indent=1))
+            if not os.path.exists(p):
+                continue
+            d = json.load(open(p))
+            C = d["contrasts"]
+            chs = [ps["BH"]["C_H"] for ps in d["per_seed"]]
+            print("%-22s %-10s %6.2f  %-26s %-26s %-26s %6.3f  %s" % (
+                mo, ds, d["readers"]["B"]["within"], f(C["BH_minus_B"]), f(C["boostBH_minus_boostB"]),
+                f(C["H_minus_B"]), d["control"]["p_value"], chs))
+            rows["%s/%s" % (mo, ds)] = {"B_within": d["readers"]["B"]["within"], "contrasts": C,
+                                         "control": {k: d["control"][k] for k in ("median_delta", "p05_p95", "p_value")},
+                                         "C_H_per_seed": chs}
+    json.dump(rows, open(os.path.join(out_dir, "summary.json"), "w"), indent=1)
 
 
 # ---------------------------------------------------------------------------------------------

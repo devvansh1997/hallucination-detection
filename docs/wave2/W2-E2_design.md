@@ -1,6 +1,6 @@
 # W2-E2: what do hidden states add over a strong text baseline? `(B+H) − B`
 
-**Status.** Design version 3, 2026-12-07. Not built, not run.
+**Status.** Design version 3, 2026-12-07. Built. **2026-12-08: §7 deferred until the data are in** (see the note at §7).
 
 - **Version 1** (commit `d341ffd`) was audited by three agents. All gave **APPROVE WITH CHANGES**.
 - **Version 2** (`2bfae6d`) added every required change, plus the first author's additions (`W2-E2_author_notes_2026-12-07.md`). It was audited in a revision round, and again all three gave **APPROVE WITH CHANGES**.
@@ -190,6 +190,15 @@ All logistic regressions use class weights computed on their own training rows.
 
 ## 7. Decision rules (fixed before the run)
 
+> **Deferred, 2026-12-08 (first author).** Sections 7.0-7.4 (the null pilot, the margin m, the cell labels and the storyline gate) are **not applied before the data are in.** The full run reports, per cell:
+> - every contrast of section 6 with its 90% and 95% CIs;
+> - the permutation control and its p-value;
+> - the C_H each seed chose.
+>
+> m and the labels are interpreted from those numbers afterwards, and the paper states that it did so. The rules below stay in the scripts, unused.
+>
+> **Why.** The one-seed timing run (LLaMA TruthfulQA, 2026-12-07) showed that the pilot as written measures nothing: with H shuffled, the tuned stack declines H (passthrough, or a negligible weight), so B+H is about equal to B and the half-width collapses to about 0. The rule would always return m = 2.0. Rather than patch the pilot, the first author chose to look at real effect sizes first.
+
 **7.0 The margin m (the smallest effect of interest), fixed by a null pilot before any real Δ exists.**
 - `99` first runs in **null mode**, on every gate cell. It fits B, and the §5.3 stack with H permuted within each question (the §8 permutation control). The real H never enters a fit.
 - From the 20 permutation draws per cell, the pilot computes the median 90% bootstrap half-width of Δ.
@@ -292,8 +301,8 @@ Near-zero Δs of opposite sign are not a contradiction.
    - 94's likelihoods, minutes per cell;
    - the W2-E1 check, about 15–30 minutes per model.
 3. **`98_text_evidence.py`** (GPU, one job per model): passage evidence and sibling agreement. About 20–40 minutes per model. It needs the SQuAD2 reader (0.5 GB) and the NLI model (1.7 GB), downloaded once from the login node.
-4. **`99 --null`** (CPU, one job per cell): the null pilot of §7.0. The margin m is then fixed and committed.
-5. **`99`** (CPU, one job per cell): all readers. The nested stack tuning, the nonlinear tuning and H_sel dominate the cost.
+4. ~~`99 --null`~~ (deferred with §7.0, 2026-12-08).
+5. **`99`** (CPU, one job per cell): all readers, and the §8 permutation control (20 draws, drawn in the same job). The nested stack tuning, the nonlinear tuning and H_sel dominate the cost.
    - Expect 3–8 hours per cell, more for NQ-Open.
    - One seed is timed first, then a hard per-cell cap is set.
 
@@ -317,7 +326,7 @@ Deterministic fixtures are used where an assertion would otherwise be stochastic
 4. the LOTUS/ACT-ViT re-reports;
 5. NQ-Open down to one model.
 
-Never cut the evidence features, the nested stack, the shared bootstrap, the null pilot, or the TruthfulQA and TyDiQA-GP cells.
+Never cut the evidence features, the nested stack, the shared bootstrap, or the TruthfulQA and TyDiQA-GP cells.
 
 ## 12. Changes
 
