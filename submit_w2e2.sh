@@ -10,7 +10,12 @@
 #           nll        2 GPU jobs: 94 likelihoods for nq_open (both models)
 #   wave 2  evidence   6 GPU jobs: 98 text evidence, one per cell (needs fetch)
 #           prov       2 GPU jobs: 97 check version 3 on nq_open -> results/provenance_v3_nq/ (needs nll)
-#   wave 3  null / full  (99; added when 99 is built)
+#   wave 3  timing     1 CPU job: 99 --null on one seed of LLaMA TruthfulQA (sizes the time limits)
+#           null       6 CPU jobs: 99 --null, the section 7.0 pilot (nq_open only once its prov report exists)
+#   wave 4  margin     1 CPU job: 99 --fix-margin (once every gate cell's null pilot exists; fixes m, commit it)
+#   wave 5  full       6 CPU jobs: 99, every reader (needs margin.json and the cell's null pilot)
+#           summary    1 CPU job: 99 --summarize (dataset, regime and storyline gate)
+# 99 runs on Stokes: EXCLUDE= bash submit_w2e2.sh null   (CPU only; Stokes has the larger CPU budget)
 #
 # Stokes (CPU stages: fetch, survey, and 99 later): same filesystem, separate scheduler. From a Stokes login
 # shell: EXCLUDE= bash submit_w2e2.sh survey     (evidence on Stokes: EXCLUDE= EVID_CPU=1 CPUS=32 bash submit_w2e2.sh evidence)
@@ -28,8 +33,8 @@ if [ -n "${CONDA_DEFAULT_ENV:-}" ] && [ "${CONDA_DEFAULT_ENV}" != "base" ]; then
 fi
 
 STAGE_ARG="${1:-}"
-case "$STAGE_ARG" in fetch|survey|nll|evidence|prov) ;; *)
-    echo "usage: bash submit_w2e2.sh fetch | survey | nll | evidence | prov   (DRY=1 to check, FORCE=1 to redo)" >&2
+case "$STAGE_ARG" in fetch|survey|nll|evidence|prov|timing|null|margin|full|summary) ;; *)
+    echo "usage: bash submit_w2e2.sh fetch|survey|nll|evidence|prov|timing|null|margin|full|summary   (DRY=1, FORCE=1)" >&2
     exit 1 ;;
 esac
 
@@ -39,7 +44,7 @@ CPU_PART="${CPU_PART:-normal}"
 EXCLUDE="${EXCLUDE-evc103}"     # EXCLUDE= (empty) on Stokes: evc103 is a Newton node
 CPUS="${CPUS:-8}"
 mkdir -p "$HD_REPO/slurm_logs" "$HD_REPO/results/incremental_value" "$HD_REPO/results/provenance_v3_nq"
-for f in 94_answer_nll.py 97_provenance_check.py 98_text_evidence.py; do
+for f in 94_answer_nll.py 97_provenance_check.py 98_text_evidence.py 99_incremental_value.py; do
     [ -f "$HD_REPO/$f" ] || { echo "ERROR: $f missing -- git pull?" >&2; exit 1; }
 done
 
@@ -108,6 +113,34 @@ prov)
               "$DATA_DIR/$MO/nq_open_answer_nll.npz" 0 \
               97_provenance_check.py --model_folder "$MO" --datasets nq_open --out-dir results/provenance_v3_nq
     done ;;
+timing)
+    queue "iv-timing" 0 64G 12:00:00 "" "$DATA_DIR/llama-3.1-8b/truthfulqa_text_evidence.npz" 0 \
+          99_incremental_value.py --null --model_folder llama-3.1-8b --dataset truthfulqa --seeds 42 \
+          --out-dir results/incremental_value/timing ;;
+null|full)
+    IV="$HD_REPO/results/incremental_value"
+    for MO in $MODELS; do
+        for DS in truthfulqa nq_open tydiqa_gp; do
+            mem=64G; [ "$DS" = "nq_open" ] && mem=160G
+            need="$DATA_DIR/$MO/${DS}_text_evidence.npz"
+            [ "$DS" = "nq_open" ] && [ ! -f "$HD_REPO/results/provenance_v3_nq/provenance_${MO}.json" ] && \
+                need="$HD_REPO/results/provenance_v3_nq/provenance_${MO}.json"
+            if [ "$STAGE_ARG" = "null" ]; then
+                queue "ivn-${MO:0:4}-${DS:0:4}" 0 "$mem" "${IV_TIME:-48:00:00}" "$IV/null_${MO}_${DS}.json" "$need" 0 \
+                      99_incremental_value.py --null --model_folder "$MO" --dataset "$DS"
+            else
+                [ -f "$IV/margin.json" ] || { echo "  full: NOT READY (margin.json missing; run the margin stage)"; break 2; }
+                [ -f "$IV/null_${MO}_${DS}.json" ] || need="$IV/null_${MO}_${DS}.json"
+                queue "ivf-${MO:0:4}-${DS:0:4}" 0 "$mem" "${IV_TIME:-72:00:00}" "$IV/iv_${MO}_${DS}.json" "$need" 0 \
+                      99_incremental_value.py --model_folder "$MO" --dataset "$DS"
+            fi
+        done
+    done ;;
+margin)
+    queue "iv-margin" 0 8G 00:20:00 "$HD_REPO/results/incremental_value/margin.json" "" 0 \
+          99_incremental_value.py --fix-margin ;;
+summary)
+    queue "iv-summary" 0 8G 00:20:00 "" "" 0 99_incremental_value.py --summarize ;;
 esac
 echo
 echo "Queued $N job(s). Logs: slurm_logs/<name>_<jobid>.out"
