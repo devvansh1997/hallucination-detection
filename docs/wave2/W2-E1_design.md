@@ -238,6 +238,49 @@ Three independent agents audited version 2 (script SHA-256 `c12bdaa3…`; output
 - The text check was run on the real files on CPU. All 4 cells had 0 mismatches (section 9).
 - The extra handling of the tokenizer's space cleanup was dropped: with transformers 5.13.0, every setting decodes to the same text.
 
-## 13. Run 3 result (version 3)
+## 13. Run 3 result (version 3; 2026-12-06)
 
-Not yet run.
+Commit `aa4fcfc` (script SHA-256 `afb01469…`); jobs 1297639 (Qwen) and 1297640 (LLaMA), both on an H100; results in `results/provenance_v3/`.
+
+**Verdict under section 5: FAIL.** 3 of 4 cells pass. LLaMA TyDiQA-GP fails on one row of 4,400: row 4302's unpadded feature replay correlates 0.958 with its stored row, below the 0.98 floor.
+
+| Cell | Text (check 3) | Likelihood, every row (check 5) | Features, every row (check 4) | Controls |
+|---|---|---|---|---|
+| Qwen TruthfulQA | 0 mismatches | max diff 0.0 | min own corr 0.9994; min sibling margin +0.00009; 4 near-ties | 4 of 4 caught |
+| Qwen TyDiQA-GP | 0 | 0.0 | 0.9990; +0.00038; 0 | 4 of 4 |
+| LLaMA TruthfulQA | 0 | 0.0 | 0.9928; +0.00037; 0 | 4 of 4 |
+| LLaMA TyDiQA-GP | 0 | 0.0 | **0.9580** (row 4302); +0.00060; 0 | 4 of 4 |
+
+- **No empty answers and no identical answers** in any cell.
+- **Every one of the 25,140 rows** matches its own stored feature row better than any differing sibling's.
+- **Row 4302 in detail:** own 0.958 against best sibling 0.902. Its text matches and its likelihood replay is exact. Its nine siblings are all at 0.9999.
+
+**Diagnostic probe after the run** (2026-12-07; GPU; LLaMA; output kept with the audit material). It recomputed every LLaMA row below 0.995 (12 in TyDiQA-GP, 1 in TruthfulQA), plus 6 ordinary rows, along 42's own path:
+- the same batch of 16 consecutive file rows;
+- zero right-padding with an attention mask;
+- bf16, the max over answer tokens of hidden states 16–24, then fp16.
+
+**All 19 rows reproduce their stored feature rows bit for bit** (max abs diff 0), row 4302 included. The stored features are exactly 42's output for these answers. The low unpadded correlations come from batch composition, not misalignment: rows 2440–2444 sit in a batch with no padding at all (row length = batch max length) and still replay unpadded at 0.994. This is the same effect version 2 found for the likelihoods (section 10).
+
+**Consequence:** the 0.98 floor on an unpadded replay was a wrong criterion, not evidence of a data problem.
+
+## 14. Closing verdict (2026-12-07)
+
+**W2-E1 is closed. The stored files are certified aligned for the 4 cells in scope.**
+
+- **By the pre-registered rule of section 5, run 3 is FAIL:** one row of 25,140 is below the 0.98 feature floor. Section 13 shows the floor was the wrong criterion. The row reproduces its stored features bit for bit through script 42's own computation, as do all 19 rows probed.
+- **The evidence for alignment is complete on every row:**
+  - text matches its tokens;
+  - likelihoods reproduce exactly;
+  - features match their own row better than any differing sibling's;
+  - all per-channel controls are caught.
+- **No version 4 was run** (decision of 2026-12-07). It would only restate this result as a formal PASS, at about a day's cost before the Dec 18 evidence freeze.
+- **Run 3's results and the probe output go to the next audit round** together with the W2-E2 design, not as a separate audit.
+- **Carried into W2-E2:**
+  - Its loader recomputes token keys and text keys from the sequences file and refuses any row that disagrees with `results/provenance_v3/manifest_<model>_<ds>.npz`.
+  - Its likelihood feature uses 94's stored values with the direction fixed (higher = hallucination), never recomputed.
+- **Part B stands as measured:**
+  - 5 of 16 published Table 1 values reproduce;
+  - 6 match only with the score direction flipped;
+  - 5 match neither (the Qwen TruthfulQA Perplexity miss, +2.08, is within one seed s.d.).
+  - The paper reports harness values with fixed directions.
