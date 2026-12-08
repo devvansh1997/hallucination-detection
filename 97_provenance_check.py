@@ -774,6 +774,8 @@ def main():
     p.add_argument("--data-dir", default=None)
     p.add_argument("--out-dir", default=DEFAULT_OUT)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--datasets", nargs="+", default=list(DATASETS),
+                   help="cells to check (default: the four W2-E1 cells); W2-E2 adds nq_open into its own out dir")
     a = p.parse_args()
     if a.self_test:
         raise SystemExit(0 if self_test() else 1)
@@ -786,7 +788,7 @@ def main():
     if not data_dir:
         import yaml
         data_dir = yaml.safe_load(open(os.path.join(HERE, "config.yaml")))["output"]["data_dir"]
-    rep = run(a.model_folder, data_dir, a.out_dir, a.device)
+    rep = run(a.model_folder, data_dir, a.out_dir, a.device, datasets=tuple(a.datasets))
     raise SystemExit(0 if rep["pass"] else 2)
 
 
