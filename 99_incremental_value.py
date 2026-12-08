@@ -609,6 +609,12 @@ def within_question_perm(pid, rng):
     return perm
 
 
+def _perm_stack(Zs, cb, y, pid, tr, te, folds, perm):
+    """One permutation draw (own ledger; runs in a worker process)."""
+    r = run_stack(Zs, cb, y, pid, tr, te, folds, Ledger(), perm=perm)
+    return r["s"], r["C_H"]
+
+
 def run_cell(D, cfg, mode, log=print):
     """D: y, pid, is_known, T (TextInputs), H (provider: fit rows -> Z for all rows), conf (nll_mean, sib),
     passage_drop {"no_passage": names, "no_span": names} or {}, windows (H_sel providers) or None.
@@ -627,18 +633,24 @@ def run_cell(D, cfg, mode, log=print):
         folds = grouped_folds(pid[tr])
         S, info = {}, {"seed": int(seed)}
         cb = crossfit_b(D["T"], y, pid, tr, te, folds, seed, ledger, refit=(mode == "full"))
+        log("      seed %d: B cross-fitted (%.0fs)" % (seed, time.time() - t0))
         S["B"] = cb["sB"]
         info["B"] = cb["info"]
         if not passthrough_check(cb, te):
             raise AssertionError("passthrough check failed")
         Zs = {k: D["H"](tr[a]) for k, (a, b) in enumerate(folds)}
         Zs["tr"] = D["H"](tr)
+        log("      seed %d: H bases fitted (%.0fs)" % (seed, time.time() - t0))
         rng = np.random.default_rng(1000 + int(seed))
-        for d in range(cfg["n_perm"]):
-            perm = within_question_perm(pid, rng)
-            r = run_stack(Zs, cb, y, pid, tr, te, folds, ledger, perm=perm)
-            perm_s[d].append(r["s"])
-            perm_C.append(r["C_H"])
+        perms = [within_question_perm(pid, rng) for d in range(cfg["n_perm"])]
+        if perms:
+            from joblib import Parallel, delayed
+            out = Parallel(n_jobs=cfg.get("n_jobs", 1), backend="loky")(
+                delayed(_perm_stack)(Zs, cb, y, pid, tr, te, folds, pm) for pm in perms)
+            for d, (sp, C) in enumerate(out):
+                perm_s[d].append(sp)
+                perm_C.append(C)
+            log("      seed %d: %d permutation draws (%.0fs)" % (seed, len(perms), time.time() - t0))
         if mode == "full":
             S["B_refit"] = cb["refit"]
             st = run_stack(Zs, cb, y, pid, tr, te, folds, ledger)
@@ -825,7 +837,8 @@ def run_real(model_folder, dataset, data_dir, out_dir, mode, seeds=None):
     D, dig = load_cell(model_folder, dataset, data_dir, with_windows=(mode == "full"))
     print("[%s/%s] %s mode | %d answers | %d questions | loaded in %.0fs" % (
         model_folder, dataset, mode, len(D["y"]), len(np.unique(D["pid"])), time.time() - t0), flush=True)
-    cfg = {"canonical": c, "seeds": seeds or c["seeds"], "n_boot": N_BOOT, "n_perm": N_PERM}
+    n_jobs = max(1, min(N_PERM, int(os.environ.get("SLURM_CPUS_PER_TASK") or 1) // 2))
+    cfg = {"canonical": c, "seeds": seeds or c["seeds"], "n_boot": N_BOOT, "n_perm": N_PERM, "n_jobs": n_jobs}
     if mode == "full":          # the permutation control is the null pilot's (section 8): reused, not redrawn
         null = json.load(open(P["null"] + ".json"))
         if null["seeds"] != list(cfg["seeds"]):
@@ -1059,9 +1072,6 @@ def main():
     if data_dir is None:
         import yaml
         data_dir = yaml.safe_load(open(os.path.join(HERE, "config.yaml")))["output"]["data_dir"]
-    threads = int(os.environ.get("SLURM_CPUS_PER_TASK") or 0)
-    if threads > 0:
-        os.environ.setdefault("OMP_NUM_THREADS", str(threads))
     run_real(a.model_folder, a.dataset, data_dir, a.out_dir, "null" if a.null else "full", a.seeds)
 
 
