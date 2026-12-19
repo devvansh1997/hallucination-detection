@@ -323,6 +323,12 @@ Deterministic fixtures are used where an assertion would otherwise be stochastic
 - NQ-Open has about 4.4 times as many answers as TruthfulQA, so it runs one job per seed (`99 --part`), then a merge (`99 --merge`). The merged result is identical to a one-job run; this was checked against the pre-split code on synthetic data.
 - It also uses cut 1 below: 10 permutation draws per seed instead of 20. In the four finished cells, the control's 5th–95th percentiles all lay within ±0.7 points.
 
+**NQ-Open likelihoods recomputed (2026-12-19).**
+- The first completed W2-E1 check on NQ-Open failed on likelihoods only (tolerance 1e-4): 13,852 of 36,100 rows for Qwen (max 0.27) and 1,330 for LLaMA (max 0.08). Text and hidden states had no failures.
+- Cause: the stored values came from H100 HBM3 cards, the check ran on H100 PCIe cards. Recomputing them with 94 on PCIe cards matches the failed replay exactly, on every row of both models.
+- The PCIe values now replace the stored ones for NQ-Open, and the check is rerun with its thresholds unchanged. The originals are kept as `nq_open_answer_nll_hbm3_2026-12-09.npz`, the failed reports in `results/provenance_v3_nq_fail_2026-12-19/`.
+- The other four cells were computed and checked on HBM3 cards and are unchanged.
+
 **Cut order if time runs short:**
 1. permutation draws, from 20 down to 10;
 2. the nonlinear tuning grid;
