@@ -44,7 +44,7 @@ PART="${PART:-normal}"        # Newton: highgpu now needs >= 4 GPUs per job; nor
 CPU_PART="${CPU_PART:-normal}"
 EXCLUDE="${EXCLUDE-evc103}"     # EXCLUDE= (empty) on Stokes: evc103 is a Newton node
 CPUS="${CPUS:-8}"
-case "$(scontrol show config 2>/dev/null | sed -n "s/^ClusterName *= *//p")" in newton) export SBATCH_ACCOUNT="${SBATCH_ACCOUNT:-sibrahim}" ;; esac   # Newton refuses jobs without --account
+export SBATCH_ACCOUNT="${SBATCH_ACCOUNT:-sibrahim}"   # Newton and Stokes both refuse jobs without --account
 mkdir -p "$HD_REPO/slurm_logs" "$HD_REPO/results/incremental_value" "$HD_REPO/results/provenance_v3_nq"
 for f in 94_answer_nll.py 97_provenance_check.py 98_text_evidence.py 99_incremental_value.py; do
     [ -f "$HD_REPO/$f" ] || { echo "ERROR: $f missing -- git pull?" >&2; exit 1; }
