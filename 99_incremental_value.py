@@ -11,6 +11,9 @@ Modes (each CPU; one job per cell):
                 the permutation control (drawn here, or reused from a matching null pilot). No margin and
                 no outcome labels: those are interpreted after the numbers are in.
   --summarize   every finished cell's contrasts in one table (summary.json).
+  --part S      the full run for seed S only, saved to parts/<model>_<ds>_seed<S>.pkl (one job per seed).
+  --merge       aggregates the 5 parts into the cell's iv json; identical to a one-job run.
+  --n-perm K    permutation-control draws per seed (default 20).
   --self-test   synthetic data only.
 
 Scores are hallucination scores: higher = more likely wrong (label 1). Within-question AUROC counts
@@ -615,99 +618,107 @@ def _perm_stack(Zs, cb, y, pid, tr, te, folds, perm):
     return r["s"], r["C_H"]
 
 
-def run_cell(D, cfg, mode, log=print):
-    """D: y, pid, is_known, T (TextInputs), H (provider: fit rows -> Z for all rows), conf (nll_mean, sib),
-    passage_drop {"no_passage": names, "no_span": names} or {}, windows (H_sel providers) or None.
-    cfg: seeds, n_boot, n_perm, split (canonical question_split). mode: "null" or "full"."""
+def run_seed(D, cfg, mode, seed, log=print):
+    """Everything one seed needs: its split, B, H bases, the permutation stacks and (full mode) every reader.
+    Depends on the seed alone (the permutations draw from default_rng(1000 + seed)), so seeds can run as
+    separate jobs and be merged by aggregate() with results identical to one sequential run."""
     y, pid = np.asarray(D["y"]), np.asarray(D["pid"])
     c = cfg["canonical"]
-    draws = Draws(pid, cfg["n_boot"], seed=0)
     ledger = Ledger()
-    points, boots, per_seed, scores = [], [], [], []
-    perm_s = {d: [] for d in range(cfg["n_perm"])}
-    perm_C = []
+    perm_s, perm_C = [], []
     t0 = time.time()
-    for seed in cfg["seeds"]:
-        tr, te = c["question_split"](D["is_known"], pid, len(y), seed)
-        tr, te = np.asarray(tr, dtype=int), np.asarray(te, dtype=int)
-        folds = grouped_folds(pid[tr])
-        S, info = {}, {"seed": int(seed)}
-        cb = crossfit_b(D["T"], y, pid, tr, te, folds, seed, ledger, refit=(mode == "full"))
-        log("      seed %d: B cross-fitted (%.0fs)" % (seed, time.time() - t0))
-        S["B"] = cb["sB"]
-        info["B"] = cb["info"]
-        if not passthrough_check(cb, te):
-            raise AssertionError("passthrough check failed")
-        Zs = {k: D["H"](tr[a]) for k, (a, b) in enumerate(folds)}
-        Zs["tr"] = D["H"](tr)
-        log("      seed %d: H bases fitted (%.0fs)" % (seed, time.time() - t0))
-        rng = np.random.default_rng(1000 + int(seed))
-        perms = [within_question_perm(pid, rng) for d in range(cfg["n_perm"])]
-        if perms:
-            from joblib import Parallel, delayed
-            out = Parallel(n_jobs=cfg.get("n_jobs", 1), backend="loky")(
-                delayed(_perm_stack)(Zs, cb, y, pid, tr, te, folds, pm) for pm in perms)
-            for d, (sp, C) in enumerate(out):
-                perm_s[d].append(sp)
-                perm_C.append(C)
-            log("      seed %d: %d permutation draws (%.0fs)" % (seed, len(perms), time.time() - t0))
-        if mode == "full":
-            S["B_refit"] = cb["refit"]
-            st = run_stack(Zs, cb, y, pid, tr, te, folds, ledger)
-            S["BH"] = st["s"]
-            info["BH"] = {k: v for k, v in st.items() if k != "s"}
-            if st["w_B"] is not None and st["w_B"] < 0:
-                raise AssertionError("w_B < 0")
-            ha = run_h_alone(Zs, y, pid, tr, te, folds, seed, ledger)
-            S["H"] = ha["s"]
-            info["H"] = {k: v for k, v in ha.items() if k != "s"}
-            nl = run_nonlinear(Zs, cb, y, pid, tr, te, folds, seed, ledger)
-            S["boost_B"], S["boost_BH"] = nl["boost_B"]["s"], nl["boost_BH"]["s"]
-            info["nonlinear"] = {k: v["setting"] for k, v in nl.items()}
-            for name, drop in D.get("passage_drop", {}).items():
-                S["B_" + name] = crossfit_b(D["T"], y, pid, tr, te, folds, seed, ledger, drop=drop)["sB"]
-            if D.get("windows"):
-                s0, Zsel, sc = select_window(D["windows"], y, pid, tr, folds, seed, ledger)
-                st2 = run_stack(Zsel, cb, y, pid, tr, te, folds, ledger)
-                S["BH_sel"] = st2["s"]
-                S["H_sel"] = run_h_alone(Zsel, y, pid, tr, te, folds, seed, ledger)["s"]
-                info["H_sel"] = {"start": int(s0), "window_scores": {str(k): v for k, v in sc.items()},
-                                 "C_H": st2["C_H"]}
-            del Zs
+    tr, te = c["question_split"](D["is_known"], pid, len(y), seed)
+    tr, te = np.asarray(tr, dtype=int), np.asarray(te, dtype=int)
+    folds = grouped_folds(pid[tr])
+    S, info = {}, {"seed": int(seed)}
+    cb = crossfit_b(D["T"], y, pid, tr, te, folds, seed, ledger, refit=(mode == "full"))
+    log("      seed %d: B cross-fitted (%.0fs)" % (seed, time.time() - t0))
+    S["B"] = cb["sB"]
+    info["B"] = cb["info"]
+    if not passthrough_check(cb, te):
+        raise AssertionError("passthrough check failed")
+    Zs = {k: D["H"](tr[a]) for k, (a, b) in enumerate(folds)}
+    Zs["tr"] = D["H"](tr)
+    log("      seed %d: H bases fitted (%.0fs)" % (seed, time.time() - t0))
+    rng = np.random.default_rng(1000 + int(seed))
+    perms = [within_question_perm(pid, rng) for d in range(cfg["n_perm"])]
+    if perms:
+        from joblib import Parallel, delayed
+        out = Parallel(n_jobs=cfg.get("n_jobs", 1), backend="loky")(
+            delayed(_perm_stack)(Zs, cb, y, pid, tr, te, folds, pm) for pm in perms)
+        for d, (sp, C) in enumerate(out):
+            perm_s.append(sp)
+            perm_C.append(C)
+        log("      seed %d: %d permutation draws (%.0fs)" % (seed, len(perms), time.time() - t0))
+    if mode == "full":
+        S["B_refit"] = cb["refit"]
+        st = run_stack(Zs, cb, y, pid, tr, te, folds, ledger)
+        S["BH"] = st["s"]
+        info["BH"] = {k: v for k, v in st.items() if k != "s"}
+        if st["w_B"] is not None and st["w_B"] < 0:
+            raise AssertionError("w_B < 0")
+        ha = run_h_alone(Zs, y, pid, tr, te, folds, seed, ledger)
+        S["H"] = ha["s"]
+        info["H"] = {k: v for k, v in ha.items() if k != "s"}
+        nl = run_nonlinear(Zs, cb, y, pid, tr, te, folds, seed, ledger)
+        S["boost_B"], S["boost_BH"] = nl["boost_B"]["s"], nl["boost_BH"]["s"]
+        info["nonlinear"] = {k: v["setting"] for k, v in nl.items()}
+        for name, drop in D.get("passage_drop", {}).items():
+            S["B_" + name] = crossfit_b(D["T"], y, pid, tr, te, folds, seed, ledger, drop=drop)["sB"]
+        if D.get("windows"):
+            s0, Zsel, sc = select_window(D["windows"], y, pid, tr, folds, seed, ledger)
+            st2 = run_stack(Zsel, cb, y, pid, tr, te, folds, ledger)
+            S["BH_sel"] = st2["s"]
+            S["H_sel"] = run_h_alone(Zsel, y, pid, tr, te, folds, seed, ledger)["s"]
+            info["H_sel"] = {"start": int(s0), "window_scores": {str(k): v for k, v in sc.items()},
+                             "C_H": st2["C_H"]}
+        del Zs
+    log("    seed %-3d B %.4f%s | %d perm draws | %.0fs" % (
+        seed, within_auroc(S["B"][te], y[te], pid[te]),
+        "" if mode != "full" else "  B+H %.4f (C_H %g)" % (within_auroc(S["BH"][te], y[te], pid[te]), info["BH"]["C_H"]),
+        cfg["n_perm"], time.time() - t0))
+    return {"seed": int(seed), "te": te, "info": info, "S": dict(S), "perm": list(perm_s), "perm_C": perm_C,
+            "ledger_n": ledger.n}
+
+
+def aggregate(D, cfg, mode, parts):
+    """Section 6 outcomes from per-seed parts (one per seed, in cfg["seeds"] order)."""
+    y, pid = np.asarray(D["y"]), np.asarray(D["pid"])
+    if [pt["seed"] for pt in parts] != [int(x) for x in cfg["seeds"]]:
+        raise AssertionError("parts do not match the seeds")
+    n_perm = min(len(pt["perm"]) for pt in parts)
+    if any(len(pt["perm"]) != n_perm for pt in parts):
+        raise AssertionError("parts ran different numbers of permutation draws")
+    draws = Draws(pid, cfg["n_boot"], seed=0)
+    conf = lambda te: (D["conf"][0][te], D["conf"][1][te])
+    points, boots = [], []
+    for part in parts:
+        te = part["te"]
         pt, bt = {}, {}
-        for a, s in S.items():
-            pt[a], bt[a] = seed_metrics(draws, s[te], y[te], pid[te], (D["conf"][0][te], D["conf"][1][te]))
+        for a, v in part["S"].items():
+            pt[a], bt[a] = seed_metrics(draws, v[te], y[te], pid[te], conf(te))
         points.append(pt)
         boots.append(bt)
-        per_seed.append(info)
-        scores.append({a: s.astype(np.float32) for a, s in S.items()})
-        log("    seed %-3d B %.4f%s | %d perm draws | %.0fs" % (
-            seed, pt["B"]["within"],
-            "" if mode != "full" else "  B+H %.4f (C_H %g)  H %.4f  boostB %.4f boostBH %.4f" % (
-                pt["BH"]["within"], info["BH"]["C_H"], pt["H"]["within"], pt["boost_B"]["within"],
-                pt["boost_BH"]["within"]),
-            cfg["n_perm"], time.time() - t0))
-        D["_te_" + str(seed)] = te
-
-    # permutation control: per draw d, one perm stack per seed
     pc = []
-    for d in range(cfg["n_perm"]):
+    for d in range(n_perm):
         pp, bb = [], []
-        for i, seed in enumerate(cfg["seeds"]):
-            te = D["_te_" + str(seed)]
-            p1, b1 = seed_metrics(draws, perm_s[d][i][te], y[te], pid[te], (D["conf"][0][te], D["conf"][1][te]))
+        for i, part in enumerate(parts):
+            te = part["te"]
+            p1, b1 = seed_metrics(draws, part["perm"][d][te], y[te], pid[te], conf(te))
             pp.append({"B": points[i]["B"], "P": p1})
             bb.append({"B": boots[i]["B"], "P": b1})
         pc.append(contrast(pp, bb, "P", "B"))
+    perm_C = [C for part in parts for C in part["perm_C"]]
     deltas = np.array([x["delta"] for x in pc])
     halfs = np.array([x.get("half90", np.nan) for x in pc])
-    control = {} if not pc else {"n_draws": int(cfg["n_perm"]), "median_delta": float(np.median(deltas)),
+    control = {} if not pc else {"n_draws": int(n_perm), "median_delta": float(np.median(deltas)),
                "p05_p95": [float(np.percentile(deltas, 5)), float(np.percentile(deltas, 95))],
                "median_half90": float(np.nanmedian(halfs)),
                "share_CH0": float(np.mean(np.asarray(perm_C) == 0.0)),
                "deltas": deltas.tolist(), "half90s": halfs.tolist(),
                "flag": bool(abs(np.median(deltas)) > 1.0)}
-    res = {"control": control, "per_seed": per_seed, "leakage_records": ledger.n,
+    res = {"control": control, "per_seed": [part["info"] for part in parts],
+           "leakage_records": int(sum(part["ledger_n"] for part in parts)),
            "counts": [{k: points[i]["B"][k] for k in ("n_mixed", "n_pairs", "n_conf_pairs", "n_conf_questions")}
                       for i in range(len(points))]}
     if mode == "full":
@@ -721,8 +732,16 @@ def run_cell(D, cfg, mode, log=print):
                             "H_minus_B": contrast(points, boots, "H", "B")}
         if "BH_sel" in readers:
             res["contrasts"]["BHsel_minus_B"] = contrast(points, boots, "BH_sel", "B")
-    res["_scores"] = {"perm": perm_s, "S": scores}
+    res["_scores"] = {"perm": {d: [part["perm"][d] for part in parts] for d in range(n_perm)},
+                      "S": [{a: v.astype(np.float32) for a, v in part["S"].items()} for part in parts]}
     return res
+
+
+def run_cell(D, cfg, mode, log=print):
+    """D: y, pid, is_known, T (TextInputs), H (provider: fit rows -> Z for all rows), conf (nll_mean, sib),
+    passage_drop {"no_passage": names, "no_span": names} or {}, windows (H_sel providers) or None.
+    cfg: seeds, n_boot, n_perm, split (canonical question_split). mode: "null" or "full"."""
+    return aggregate(D, cfg, mode, [run_seed(D, cfg, mode, sd, log) for sd in cfg["seeds"]])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -824,37 +843,77 @@ def cell_paths(model_folder, dataset, out_dir):
     return {k: os.path.join(out_dir, "%s_%s_%s" % (k, model_folder, dataset)) for k in ("null", "iv")}
 
 
-def run_real(model_folder, dataset, data_dir, out_dir, mode, seeds=None):
+def part_path(model_folder, dataset, out_dir, seed):
+    return os.path.join(out_dir, "parts", "%s_%s_seed%d.pkl" % (model_folder, dataset, seed))
+
+
+def run_real(model_folder, dataset, data_dir, out_dir, mode, seeds=None, n_perm=N_PERM, part=None, merge=False):
+    """mode "null" or "full". part=seed: run that one seed (full mode) and save it under parts/.
+    merge=True: read every seed's part, aggregate, write the cell's iv json exactly as a one-job run would."""
+    import pickle
     t0 = time.time()
     c = canonical()
     os.makedirs(out_dir, exist_ok=True)
     P = cell_paths(model_folder, dataset, out_dir)
-    D, dig = load_cell(model_folder, dataset, data_dir, with_windows=(mode == "full"))
-    print("[%s/%s] %s mode | %d answers | %d questions | loaded in %.0fs" % (
-        model_folder, dataset, mode, len(D["y"]), len(np.unique(D["pid"])), time.time() - t0), flush=True)
-    n_jobs = max(1, min(N_PERM, int(os.environ.get("SLURM_CPUS_PER_TASK") or 1) // 2))
-    cfg = {"canonical": c, "seeds": seeds or c["seeds"], "n_boot": N_BOOT, "n_perm": N_PERM, "n_jobs": n_jobs}
+    D, dig = load_cell(model_folder, dataset, data_dir, with_windows=(mode == "full" and not merge))
+    print("[%s/%s] %s mode%s | %d answers | %d questions | loaded in %.0fs" % (
+        model_folder, dataset, mode, " (seed %d part)" % part if part is not None else " (merge)" if merge else "",
+        len(D["y"]), len(np.unique(D["pid"])), time.time() - t0), flush=True)
+    n_jobs = max(1, min(n_perm, int(os.environ.get("SLURM_CPUS_PER_TASK") or 1) // 2))
+    cfg = {"canonical": c, "seeds": seeds or c["seeds"], "n_boot": N_BOOT, "n_perm": n_perm, "n_jobs": n_jobs}
+
+    if part is not None:
+        r = run_seed(D, cfg, "full", int(part), log=lambda s: print(s, flush=True))
+        r.update({"script_sha256": SCRIPT_SHA256, "inputs_sha256": dig, "n_perm": n_perm,
+                  "model_folder": model_folder, "dataset": dataset, "elapsed_seconds": round(time.time() - t0, 1)})
+        dst = part_path(model_folder, dataset, out_dir, int(part))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        pickle.dump(r, open(dst + ".tmp", "wb"), protocol=4)
+        os.replace(dst + ".tmp", dst)
+        print("wrote %s (%.0fs)" % (dst, time.time() - t0), flush=True)
+        return
+
     null = None
-    if mode == "full" and os.path.exists(P["null"] + ".json"):     # reuse a matching null pilot's control
-        null = json.load(open(P["null"] + ".json"))
-        if null["seeds"] == list(cfg["seeds"]) and null["inputs_sha256"] == dig:
-            cfg["n_perm"] = 0
-        else:
-            null = None
-    res = run_cell(D, cfg, mode, log=lambda s: print(s, flush=True))
+    if merge:
+        parts = []
+        for sd in cfg["seeds"]:
+            pp = part_path(model_folder, dataset, out_dir, int(sd))
+            if not os.path.exists(pp):
+                raise SystemExit("part missing: %s" % pp)
+            parts.append(pickle.load(open(pp, "rb")))
+        for k in ("inputs_sha256", "script_sha256", "n_perm"):
+            vals = {str(pt[k]) for pt in parts}
+            if len(vals) != 1:
+                raise SystemExit("parts disagree on %s: %s" % (k, sorted(vals)))
+        if parts[0]["inputs_sha256"] != dig:
+            raise SystemExit("parts were computed on other inputs")
+        cfg["n_perm"] = n_perm = parts[0]["n_perm"]
+        res = aggregate(D, cfg, mode, parts)
+        script_sha = parts[0]["script_sha256"]
+        elapsed = {"parts_seconds": [pt["elapsed_seconds"] for pt in parts]}
+    else:
+        if mode == "full" and os.path.exists(P["null"] + ".json"):     # reuse a matching null pilot's control
+            null = json.load(open(P["null"] + ".json"))
+            if null["seeds"] == list(cfg["seeds"]) and null["inputs_sha256"] == dig:
+                cfg["n_perm"] = 0
+            else:
+                null = None
+        res = run_cell(D, cfg, mode, log=lambda s: print(s, flush=True))
+        script_sha, elapsed = SCRIPT_SHA256, {}
     if mode == "full":
         if null is not None:
             res["control"] = null["control"]
             res["control"]["source"] = "null pilot (%s.json)" % os.path.basename(P["null"])
         else:
-            res["control"]["source"] = "drawn in this run"
+            res["control"]["source"] = "drawn in per-seed parts (merged)" if merge else "drawn in this run"
         obs = res["contrasts"]["BH_minus_B"]["delta"]
         dl = np.asarray(res["control"]["deltas"])
         res["control"]["p_value"] = float((1 + np.sum(dl >= obs)) / (1 + len(dl)))
     sc = res.pop("_scores")
-    base = {"model_folder": model_folder, "dataset": dataset, "mode": mode, "script_sha256": SCRIPT_SHA256,
-            "inputs_sha256": dig, "seeds": list(cfg["seeds"]), "n_boot": N_BOOT, "n_perm": N_PERM,
+    base = {"model_folder": model_folder, "dataset": dataset, "mode": mode, "script_sha256": script_sha,
+            "inputs_sha256": dig, "seeds": list(cfg["seeds"]), "n_boot": N_BOOT, "n_perm": int(n_perm),
             "design": "docs/wave2/W2-E2_design.md v3", "elapsed_seconds": round(time.time() - t0, 1)}
+    base.update(elapsed)
     if mode == "null":
         json.dump(dict(base, **res, complete=True), open(P["null"] + ".json", "w"), indent=1)
         print("wrote %s.json | null median half-width %.2f pts | median perm delta %+.2f"
@@ -1056,6 +1115,9 @@ def main():
     p.add_argument("--data-dir", default=None)
     p.add_argument("--out-dir", default=OUT_DIR)
     p.add_argument("--seeds", type=int, nargs="+", default=None, help="timing runs only")
+    p.add_argument("--n-perm", type=int, default=N_PERM, help="permutation-control draws per seed")
+    p.add_argument("--part", type=int, default=None, help="run one seed only and save it under parts/")
+    p.add_argument("--merge", action="store_true", help="aggregate the per-seed parts into the cell's result")
     a = p.parse_args()
     if a.self_test:
         sys.exit(0 if self_test() else 1)
@@ -1071,7 +1133,8 @@ def main():
     if data_dir is None:
         import yaml
         data_dir = yaml.safe_load(open(os.path.join(HERE, "config.yaml")))["output"]["data_dir"]
-    run_real(a.model_folder, a.dataset, data_dir, a.out_dir, "null" if a.null else "full", a.seeds)
+    run_real(a.model_folder, a.dataset, data_dir, a.out_dir, "null" if a.null else "full", a.seeds,
+             n_perm=a.n_perm, part=a.part, merge=a.merge)
 
 
 if __name__ == "__main__":

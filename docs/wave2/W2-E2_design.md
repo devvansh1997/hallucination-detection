@@ -319,6 +319,10 @@ Near-zero Δs of opposite sign are not a contradiction.
 
 Deterministic fixtures are used where an assertion would otherwise be stochastic.
 
+**NQ-Open run (2026-12-18).**
+- NQ-Open has about 4.4 times as many answers as TruthfulQA, so it runs one job per seed (`99 --part`), then a merge (`99 --merge`). The merged result is identical to a one-job run; this was checked against the pre-split code on synthetic data.
+- It also uses cut 1 below: 10 permutation draws per seed instead of 20. In the four finished cells, the control's 5th–95th percentiles all lay within ±0.7 points.
+
 **Cut order if time runs short:**
 1. permutation draws, from 20 down to 10;
 2. the nonlinear tuning grid;

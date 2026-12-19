@@ -12,6 +12,8 @@
 #           prov       2 GPU jobs: 97 check version 3 on nq_open -> results/provenance_v3_nq/ (needs nll)
 #   wave 3  timing     1 CPU job: 99 --null on one seed of LLaMA TruthfulQA (sizes the time limits)
 #           full       6 CPU jobs: 99, every reader + its own permutation control (nq_open once its prov report exists)
+#           part       10 CPU jobs: 99 --part, one per seed (nq_open by default: IV_DATASETS, N_PERM=10)
+#           merge      2 CPU jobs: 99 --merge, once a cell's 5 parts exist (same result as "full")
 #   wave 4  summary    1 CPU job: 99 --summarize (every cell's contrasts in one table; no labels)
 #   (parked) null / margin: the section 7.0 pilot and fixed m; not part of the current flow.
 # 99 runs on Stokes: EXCLUDE= CPUS=32 bash submit_w2e2.sh full   (CPU only; Stokes has the larger CPU budget)
@@ -32,8 +34,8 @@ if [ -n "${CONDA_DEFAULT_ENV:-}" ] && [ "${CONDA_DEFAULT_ENV}" != "base" ]; then
 fi
 
 STAGE_ARG="${1:-}"
-case "$STAGE_ARG" in fetch|survey|nll|evidence|prov|timing|null|margin|full|summary) ;; *)
-    echo "usage: bash submit_w2e2.sh fetch|survey|nll|evidence|prov|timing|null|margin|full|summary   (DRY=1, FORCE=1)" >&2
+case "$STAGE_ARG" in fetch|survey|nll|evidence|prov|timing|null|margin|full|part|merge|summary) ;; *)
+    echo "usage: bash submit_w2e2.sh fetch|survey|nll|evidence|prov|timing|null|margin|full|part|merge|summary   (DRY=1, FORCE=1)" >&2
     exit 1 ;;
 esac
 
@@ -57,7 +59,7 @@ queue() {   # name gpu(0|1) mem time out need download(0|1) -- script args...
     local name="$1" gpu="$2" mem="$3" tm="$4" out="$5" need="$6" dl="$7"; shift 7
     if [ -n "$need" ] && [ ! -e "$need" ]; then echo "  $name: NOT READY (missing $need)"; return; fi
     if [ "${FORCE:-0}" != "1" ] && [ -n "$out" ] && [ -f "$out" ]; then
-        if [ "${out##*.}" = "npz" ] || grep -q '"complete": true' "$out"; then
+        if [ "${out##*.}" = "npz" ] || [ "${out##*.}" = "pkl" ] || grep -q '"complete": true' "$out"; then
             echo "  $name: SKIP (exists: $out)"; return
         fi
     fi
@@ -131,6 +133,31 @@ null|full)
             else
                 queue "ivf-${MO:0:4}-${DS:0:4}" 0 "$mem" "${IV_TIME:-72:00:00}" "$IV/iv_${MO}_${DS}.json" "$need" 0 \
                       99_incremental_value.py --model_folder "$MO" --dataset "$DS"
+            fi
+        done
+    done ;;
+part|merge)
+    # one job per seed (part), then one merge job per cell; identical results to "full", ~5x less wall clock.
+    # IV_DATASETS (default nq_open) picks the cells; N_PERM (default 10) the control draws per seed.
+    IV="$HD_REPO/results/incremental_value"
+    for MO in $MODELS; do
+        for DS in ${IV_DATASETS:-nq_open}; do
+            mem=64G; [ "$DS" = "nq_open" ] && mem=160G
+            need="$DATA_DIR/$MO/${DS}_text_evidence.npz"
+            [ "$DS" = "nq_open" ] && [ ! -f "$HD_REPO/results/provenance_v3_nq/provenance_${MO}.json" ] && \
+                need="$HD_REPO/results/provenance_v3_nq/provenance_${MO}.json"
+            if [ "$STAGE_ARG" = "part" ]; then
+                for SD in 42 0 1 2 3; do
+                    queue "ivp-${MO:0:4}-${DS:0:4}-$SD" 0 "$mem" "${IV_TIME:-72:00:00}" "$IV/parts/${MO}_${DS}_seed${SD}.pkl" \
+                          "$need" 0 99_incremental_value.py --model_folder "$MO" --dataset "$DS" --part "$SD" \
+                          --n-perm "${N_PERM:-10}"
+                done
+            else
+                for SD in 42 0 1 2 3; do
+                    [ -f "$IV/parts/${MO}_${DS}_seed${SD}.pkl" ] || need="$IV/parts/${MO}_${DS}_seed${SD}.pkl"
+                done
+                queue "ivm-${MO:0:4}-${DS:0:4}" 0 "$mem" 04:00:00 "$IV/iv_${MO}_${DS}.json" "$need" 0 \
+                      99_incremental_value.py --model_folder "$MO" --dataset "$DS" --merge
             fi
         done
     done ;;
