@@ -38,10 +38,11 @@ case "$STAGE_ARG" in fetch|survey|nll|evidence|prov|timing|null|margin|full|summ
 esac
 
 HD_REPO="${HD_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-PART="${PART:-highgpu}"
+PART="${PART:-normal}"        # Newton: highgpu now needs >= 4 GPUs per job; normal has 2 x H100 per node
 CPU_PART="${CPU_PART:-normal}"
 EXCLUDE="${EXCLUDE-evc103}"     # EXCLUDE= (empty) on Stokes: evc103 is a Newton node
 CPUS="${CPUS:-8}"
+case "$(scontrol show config 2>/dev/null | sed -n "s/^ClusterName *= *//p")" in newton) export SBATCH_ACCOUNT="${SBATCH_ACCOUNT:-sibrahim}" ;; esac   # Newton refuses jobs without --account
 mkdir -p "$HD_REPO/slurm_logs" "$HD_REPO/results/incremental_value" "$HD_REPO/results/provenance_v3_nq"
 for f in 94_answer_nll.py 97_provenance_check.py 98_text_evidence.py 99_incremental_value.py; do
     [ -f "$HD_REPO/$f" ] || { echo "ERROR: $f missing -- git pull?" >&2; exit 1; }
@@ -108,7 +109,7 @@ evidence)
     done ;;
 prov)
     for MO in $MODELS; do
-        queue "prov-${MO:0:4}-nq" 1 96G 03:00:00 "$HD_REPO/results/provenance_v3_nq/provenance_${MO}.json" \
+        queue "prov-${MO:0:4}-nq" 1 80G 03:00:00 "$HD_REPO/results/provenance_v3_nq/provenance_${MO}.json" \
               "$DATA_DIR/$MO/nq_open_answer_nll.npz" 0 \
               97_provenance_check.py --model_folder "$MO" --datasets nq_open --out-dir results/provenance_v3_nq
     done ;;
