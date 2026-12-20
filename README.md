@@ -8,7 +8,7 @@ submit script (planned for after the January 2027 deadline).
 - **Rules for working here:** `AGENTS.md` (conventions, cluster pitfalls, what never to do).
 - **History of every session and decision:** `docs/PROJECT_LOG.md`.
 - **New to the code:** `docs/ONBOARDING.md`, then `docs/HANDOFF_METHODS.md`.
-- **Current experiments (ACL 2027, Wave 2):** `docs/wave2/` holds one design document per experiment.
+- The [TruthfulQA probability access pilot](docs/wave3/probability_access.md) builds on the designs in `docs/wave2/`.
 
 ## How to read a script
 
@@ -65,10 +65,14 @@ queues the cluster jobs for one script; see "Cluster" below.
 | 1 | `95_tucker_gap.py` | why LR on Tucker-2 loses to flat PCA |
 | 1 | `96_within_question_full.py` | full within-question experiment, joint text baseline, matched pairs |
 | 2 | `97_provenance_check.py` | W2-E1: do the stored files describe the same answers; Table 1 label-free rows |
+| 2 | `98_text_evidence.py`, `99_incremental_value.py`, `100_hidden_state_value.py` | text features, nested detectors and reader comparisons |
+| 3 | `101_answer_probabilities.py` | score both sets of saved answers with one model on Newton |
+| 3 | `102_probability_access.py` | compare probability and state sources on Stokes, then merge locally |
+| 3 | `103_follow_probability_access.py` | verify the two Newton outputs locally and submit the approved Stokes wave once |
 
 ## Cluster
 
-- **Where things run.** Newton (GPU, `highgpu`) and Stokes (high memory) share one filesystem. Data lives outside the repo in `../data`, `../data-math` and similar folders (see `config.yaml`).
+- **Where things run.** Newton (GPU, `normal` for single H100s) and Stokes (CPU) share one filesystem. Data lives outside the repo in `../data`, `../data-math` and similar folders (see `config.yaml`).
 - **Submit scripts.** `submit_<topic>.sh` runs no Python. Run it from a plain login shell, with no conda env active and not inside `srun`. `DRY=1` checks inputs without queuing.
 - **Job stages.** `slurm/` holds the job stages; `analysis_stage.slurm` (CPU) and `rebuttal_stage.slurm` (GPU or CPU) run any script.
 - **Local checks.** Use the conda env `hal-det`.

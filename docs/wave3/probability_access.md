@@ -148,3 +148,16 @@ Submit from a plain login shell. Run local checks in `hal-det`.
    Run `python 102_probability_access.py --merge --data-dir ../data-local
    --prov-dir ../cluster_results/provenance_v3`. Retain raw outputs outside Git.
    Review the paired intervals and the top-choice results before deciding on more compute.
+
+For a previously approved two-wave run, the workstation can perform steps 2 and 3
+with `python 103_follow_probability_access.py --jobs QWEN_JOB_ID LLAMA_JOB_ID`.
+It uses the existing SSH connections, checks Newton every ten minutes, requires two
+successful jobs and replays the validation above locally. It checks the shared checkout
+and score hashes, runs the Stokes dry run and submits once. It exits after recording
+all ten IDs in `results/probability_access/stokes.txt`. An empty or partial receipt
+requires checking the queue before any retry. Step 4 is separate.
+
+On the first launch, Newton node evc26 reported no accessible device. The Qwen
+allocation was stopped after 230 seconds and replaced with a 110-minute allocation
+on a different node. Both jobs now exclude evc26. The total GPU limit stays below
+four hours including the interrupted attempt.
