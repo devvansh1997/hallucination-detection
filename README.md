@@ -8,7 +8,7 @@ submit script (planned for after the January 2027 deadline).
 - **Rules for working here:** `AGENTS.md` (conventions, cluster pitfalls, what never to do).
 - **History of every session and decision:** `docs/PROJECT_LOG.md`.
 - **New to the code:** `docs/ONBOARDING.md`, then `docs/HANDOFF_METHODS.md`.
-- The [TruthfulQA probability access pilot](docs/wave3/probability_access.md) builds on the designs in `docs/wave2/`.
+- The [TruthfulQA probability access pilot](docs/wave3/probability_access.md) and [matched reader follow-up](docs/wave3/matched_readers.md) build on the designs in `docs/wave2/`.
 
 ## How to read a script
 
@@ -69,6 +69,8 @@ queues the cluster jobs for one script; see "Cluster" below.
 | 3 | `101_answer_probabilities.py` | score both sets of saved answers with one model on Newton |
 | 3 | `102_probability_access.py` | compare probability and state sources on Stokes, then merge locally |
 | 3 | `103_follow_probability_access.py` | verify the two Newton outputs locally and submit the approved Stokes wave once |
+| 3 | `104_matched_readers.py` | extract the missing LLaMA layers and Instruct probabilities on the original answers |
+| 3 | `105_matched_reader_value.py` | compare readers at matched layer depth with all three sets of confidence features |
 
 ## Cluster
 

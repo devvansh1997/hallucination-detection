@@ -84,59 +84,79 @@ def download(host, path):
         tmp.rename(path)
 
 
-def receipt(output):
-    pairs = re.findall(r"^(pa-fit-[a-z]+-\d+) -> (\d+)(?:;[^ \n]+)?$", output, re.M)
+def receipt(output, prefix="pa"):
+    expected = {n.replace("pa-fit-", prefix + "-fit-") for n in CPU_NAMES}
+    pairs = re.findall(r"^((?:pa|mr)-fit-[a-z]+-\d+) -> (\d+)(?:;[^ \n]+)?$", output, re.M)
     jobs = dict(pairs)
-    require(set(jobs) == CPU_NAMES and len(pairs) == len(set(jobs.values())) == len(CPU_NAMES),
+    require(set(jobs) == expected and len(pairs) == len(set(jobs.values())) == len(expected),
             "partial submission, reconcile with Stokes before resuming: " + output)
     return jobs
 
 
-def follow(jobs):
+def verify_wave(matched):
+    data = sc.ROOT.parent / "data-local"
+    prov = sc.ROOT.parent / "cluster_results/provenance_v3"
+    if matched:
+        m = importlib.import_module("104_matched_readers")
+        for role, writer in m.CELLS:
+            download("newton", m.OUT / (m.tag(role, writer) + ".npz"))
+        _, man, scores, hashes = m.inputs(data, prov, sc.OUT)
+        _, meta, receipts = m.verified(m.OUT, man, scores, hashes)
+        log("verified matched readers", meta[m.tag("base", m.Q)]["control"])
+        return "bash submit_matched_readers.sh fit " + " ".join(receipts.values())
+    for w in pilot.WRITERS:
+        download("newton", sc.score_path(sc.OUT, w))
+    _, man, digests = sc.load_inputs(data, prov)
+    _, hashes = sc.verified(sc.OUT, man, digests)
+    log("verified both score files", hashes)
+    return "bash submit_probability_access.sh fit " + " ".join(hashes[w] for w in pilot.WRITERS)
+
+
+def follow(jobs, matched=False):
+    experiment = importlib.import_module("105_matched_reader_value") if matched else pilot
+    out = experiment.m.OUT if matched else sc.OUT
+    prefix = "mr" if matched else "pa"
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=sc.ROOT, text=True).strip()
-    start = {"newton": jobs, "revision": revision, "code": pilot.signature()}
-    record = sc.OUT / "run.json"
+    start = {"newton": jobs, "revision": revision, "code": experiment.signature()}
+    record = out / "run.json"
     if record.exists():
         require(json.loads(record.read_text()) == start, "a different run is present")
     else:
         record.write_text(json.dumps(start, indent=2))
     log("following", jobs, revision)
     wait_for("newton", jobs)
-    for m in pilot.WRITERS:
-        download("newton", sc.score_path(sc.OUT, m))
-    _, man, digests = sc.load_inputs(sc.ROOT.parent / "data-local", sc.ROOT.parent / "cluster_results/provenance_v3")
-    _, hashes = sc.verified(sc.OUT, man, digests)
-    log("verified both score files", hashes)
+    cmd = verify_wave(matched)
 
     # A local receipt separates polling from the only non-repeatable operation.
-    stamp = sc.OUT / "stokes.txt"
+    stamp = out / "stokes.txt"
     if not stamp.exists():
-        require(pilot.signature() == start["code"], "local pilot scripts changed")
+        require(experiment.signature() == start["code"], "local pilot scripts changed")
         pull = ('test "$(git branch --show-current)" = main && '
                 'test "$(git ls-remote origin refs/heads/main | cut -f1)" = %s && '
                 'git pull --ff-only && test "$(git rev-parse HEAD)" = %s && '
                 'git diff --quiet HEAD -- "*.py" "*.sh" config.yaml slurm/rebuttal_stage.slurm' %
                 (revision, revision))
         log(remote("stokes", pull).decode().strip())
-        cmd = "bash submit_probability_access.sh fit " + " ".join(hashes[m] for m in pilot.WRITERS)
         plan = remote("stokes", "DRY=1 " + cmd).decode()
         log(plan)
         require(plan.count("sbatch ") == len(CPU_NAMES), "unexpected plan, check for previous outputs")
         guard = ('test "$(git rev-parse HEAD)" = %s && '
                  'active=$(squeue -h -u "$USER" -o %%j) && '
-                 '! echo "$active" | grep -q "^pa-fit-" && ' % revision)
+                 '! echo "$active" | grep -q "^%s-fit-" && ' % (revision, prefix))
         # An empty receipt means the outcome is unknown. Fail closed even after a process restart.
         stamp.touch(exist_ok=False)
         output = remote("stokes", guard + cmd, submit=True).decode()
         stamp.write_text(output)
         log(output)
-    cpu = receipt(stamp.read_text())
+    cpu = receipt(stamp.read_text(), prefix)
     log("Stokes submission confirmed, stopping", cpu)
 
 
 def self_test():
     names = sorted(CPU_NAMES)
     jobs = receipt("\n".join("%s -> %d" % (n, i) for i, n in enumerate(names, 1)))
+    matched = receipt("\n".join("%s -> %s" % (n.replace("pa-", "mr-"), i) for n, i in jobs.items()), "mr")
+    assert len(matched) == 10 and not set(matched).intersection(jobs)
     assert states(b"1|pa-score-qwen|PENDING|0:0", {"pa-score-qwen": "1"}) == {"pa-score-qwen": "PENDING"}
     assert len(states(("\n".join("%s|%s|COMPLETED|0:0" % (j, n) for n, j in jobs.items())).encode(), jobs)) == 10
     for fn in (lambda: receipt("pa-fit-qwen-42 -> 12"),
@@ -156,11 +176,15 @@ if __name__ == "__main__":
     op = parser.add_mutually_exclusive_group(required=True)
     op.add_argument("--self-test", action="store_true")
     op.add_argument("--jobs", nargs=2, metavar=("QWEN_ID", "LLAMA_ID"))
+    op.add_argument("--matched-jobs", nargs=2, metavar=("BASE_ID", "INSTRUCT_ID"))
     args = parser.parse_args()
     if args.self_test:
         self_test()
     else:
-        sc.OUT.mkdir(parents=True, exist_ok=True)
-        with (sc.OUT / "follow.lock").open("a") as lock:
+        matched = args.matched_jobs is not None
+        out = importlib.import_module("104_matched_readers").OUT if matched else sc.OUT
+        names = ("mr-base", "mr-instruct") if matched else ("pa-score-qwen", "pa-score-llam")
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / "follow.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            follow(dict(zip(("pa-score-qwen", "pa-score-llam"), args.jobs)))
+            follow(dict(zip(names, args.matched_jobs or args.jobs)), matched)

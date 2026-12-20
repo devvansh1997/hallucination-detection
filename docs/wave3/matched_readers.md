@@ -103,3 +103,9 @@ Automatic ROUGE-L/BLEURT judgments and reused questions limit external validity.
 4. After all ten jobs complete, copy `results/matched_readers/parts/*.npz` locally
    and run `python 105_matched_reader_value.py --merge --data-dir ../data-local
    --prov-dir ../cluster_results/provenance_v3`. Keep outputs out of Git.
+
+For an approved run, `python 103_follow_probability_access.py --matched-jobs
+BASE_JOB_ID INSTRUCT_JOB_ID` on the workstation handles steps 2 and 3 using the
+existing SSH sessions. It records the ten Stokes job IDs in
+`results/matched_readers/stokes.txt` and exits. Check the queue before retrying a
+partial submission. Step 4 remains a separate local operation.
