@@ -62,7 +62,8 @@ queue() {
     fi
     local args=(--parsable --account=sibrahim -p normal --mem=64G --cpus-per-task="$cpus"
                 --time="$time" --job-name="$name" --export=ALL)
-    if [[ $stage == score ]]; then args+=(--gres=gpu:1 --constraint=h100 --exclude=evc103); fi
+    # evc26 reported no GPU in a one-H100 allocation on Dec 20.
+    if [[ $stage == score ]]; then args+=(--gres=gpu:1 --constraint=h100 --exclude=evc103,evc26); fi
     args+=(slurm/rebuttal_stage.slurm "$@")
     if [[ $dry == 1 ]]; then
         printf 'sbatch %s\n' "${args[*]}"
@@ -76,7 +77,7 @@ queue() {
 }
 for m in "${models[@]}"; do
     if [[ $stage == score ]]; then
-        queue "pa-score-${m:0:4}" "$out/score_$m.npz" 4 02:00:00 101_answer_probabilities.py --scorer "$m"
+        queue "pa-score-${m:0:4}" "$out/score_$m.npz" 4 01:50:00 101_answer_probabilities.py --scorer "$m"
     else
         for seed in 42 0 1 2 3; do
             queue "pa-fit-${m:0:4}-$seed" "$out/parts/${m}_$seed.npz" 12 12:00:00 \
