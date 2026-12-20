@@ -243,3 +243,4 @@ reports/
 results/_selftest_*/
 results/session*_selftest_metrics.json
 slurm_logs/
+results/probability_access/
