@@ -18,6 +18,16 @@ states go through the same PCA and stack. Only the source of the states changes.
 - Check: B and B + own must reproduce W2-E2's saved scores for the same seed (correlation > 0.999), else the job stops.
 - B already holds the generator's own answer likelihood, so "own" here means beyond that likelihood.
 
+### 1b. Falcon-H1 as a third reader (`--exp falcon`; added 2026-12-19 after seeing 1, before any Falcon result)
+
+Section 1 gave own - reader above 0 for Qwen's answers and at or below 0 for LLaMA's, so "own states" and "Qwen is the
+better reader" cannot be told apart. Falcon reads both models' answers (TruthfulQA, TyDiQA-GP; files exist, no GPU).
+- Qwen's states beat Falcon's on LLaMA's answers: supports "Qwen is the better reader".
+- LLaMA's own states beat Falcon's on LLaMA's answers: leaves room for an own-model effect, but is not proof.
+- Limit, fixed in advance: all files hold hidden states 16-24. That is 36-55% of Falcon's 44 layers, against 57-86% of
+  Qwen's 28 and 50-75% of LLaMA's 32. Falcon losing may therefore be a layer effect. Falcon matching or beating a
+  model's own states is the informative outcome.
+
 ## 2. How many labels? (`--exp labels`)
 
 B, B+H and H alone trained on 5, 10, 25, 50 and 100% of the training questions; 3 nested subsamples per seed below 100%.

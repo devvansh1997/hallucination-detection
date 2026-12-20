@@ -1,15 +1,15 @@
 #!/bin/bash
 # submit_w2e7.sh -- follow-ups to W2-E2 (docs/wave2/W2-E7_design.md). CPU only, run from a Stokes login shell.
 #
-#   DRY=1 bash submit_w2e7.sh reader|labels     print the plan, queue nothing
-#   bash submit_w2e7.sh reader|labels           one job per model, dataset and seed; finished parts are skipped
+#   DRY=1 bash submit_w2e7.sh reader|falcon|labels     print the plan, queue nothing
+#   bash submit_w2e7.sh reader|falcon|labels           one job per model, dataset and seed; finished parts are skipped
 #   MODELS=... DATASETS=... SEEDS=...           restrict it
 #
 # "reader" needs ../data-crossread/<other>_reads_<model>/<dataset>_window.json (65; nq_open needs a Newton GPU first).
-# Afterwards: python 100_hidden_state_value.py --exp reader|labels --merge   (light; runs anywhere the parts are)
+# Afterwards: python 100_hidden_state_value.py --exp reader|falcon|labels --merge   (light; runs anywhere the parts are)
 set -euo pipefail
 EXP="${1:-}"
-case "$EXP" in reader|labels) ;; *) echo "usage: bash submit_w2e7.sh reader|labels" >&2; exit 1 ;; esac
+case "$EXP" in reader|falcon|labels) ;; *) echo "usage: bash submit_w2e7.sh reader|falcon|labels" >&2; exit 1 ;; esac
 [ -z "${SLURM_JOB_ID:-}" ] || { echo "REFUSING: inside a Slurm job. Submit from a login shell." >&2; exit 1; }
 if [ -n "${CONDA_DEFAULT_ENV:-}" ] && [ "${CONDA_DEFAULT_ENV}" != "base" ]; then
     echo "REFUSING: conda env '$CONDA_DEFAULT_ENV' is active. Run 'conda deactivate' first." >&2; exit 1
@@ -22,10 +22,11 @@ mkdir -p slurm_logs "$OUT/parts"
 N=0
 for MO in ${MODELS:-$Q $L}; do
   [ "$MO" = "$Q" ] && OTHER=$L || OTHER=$Q
+  [ "$EXP" = falcon ] && OTHER=falcon-h1-7b-base
   for DS in ${DATASETS:-tydiqa_gp truthfulqa nq_open}; do
     mem=64G; cpus="${CPUS:-12}"
     [ "$DS" = nq_open ] && { mem=160G; cpus="${CPUS:-20}"; }
-    if [ "$EXP" = reader ] && [ ! -f "../data-crossread/${OTHER}_reads_${MO}/${DS}_window.json" ]; then
+    if [ "$EXP" != labels ] && [ ! -f "../data-crossread/${OTHER}_reads_${MO}/${DS}_window.json" ]; then
       echo "  $MO $DS: NOT READY (no cross-read file)"; continue
     fi
     for SD in ${SEEDS:-42 0 1 2 3}; do

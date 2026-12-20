@@ -8,6 +8,7 @@ Experiments (--exp):
   reader   Whose hidden states? B plus the generator's own states, against B plus the states of a DIFFERENT
            model reading the same answers (65_extract_cross_read.py). Readers: B, BH_own, BH_reader, BH_both,
            H_own, H_reader, and a control: BH_reader plus the generator's states shuffled within question.
+  falcon   "reader" with Falcon-H1 as the model reading the answers (TruthfulQA and TyDiQA-GP only).
   labels   How many labels? B, B+H and H alone trained on a share of the training questions. The PCA basis is
            fitted on all training answers because it needs no labels.
 Stages:
@@ -47,6 +48,8 @@ def _load(name, filename):
 s99 = _load("s99", "99_incremental_value.py")
 OUT_DIR = os.path.join(HERE, "results", "hidden_state_value")
 OTHER = {"qwen-2.5-7b-instruct": "llama-3.1-8b", "llama-3.1-8b": "qwen-2.5-7b-instruct"}
+FALCON = "falcon-h1-7b-base"
+READER_EXPS = ("reader", "falcon")       # same computation; only the model that reads the answers differs
 FRACS = (0.05, 0.10, 0.25, 0.50, 1.0)
 REPEATS = 3                # subsamples per seed at every share below 1
 MIN_MIXED = 24             # a share is skipped when fewer labelled questions have both a right and a wrong answer
@@ -246,8 +249,49 @@ def merge_labels(base, entries, n_boot):
     return {"shares": res, "gain_minus_gain_at_full": trend, "seeds": seeds}
 
 
-MERGE = {"reader": merge_reader, "labels": merge_labels}
-RUN = {"reader": run_reader_seed, "labels": run_labels_seed}
+MERGE = {"reader": merge_reader, "falcon": merge_reader, "labels": merge_labels}
+RUN = {"reader": run_reader_seed, "falcon": run_reader_seed, "labels": run_labels_seed}
+
+
+def join_readers(a, b):
+    """One seed's "reader" and "falcon" entries as one entry, so the two readers can be compared pair by pair.
+    B and B+own were computed in both jobs and must agree."""
+    te = a["te"]
+    if not np.array_equal(te, b["te"]):
+        raise SystemExit("the two reader runs scored different rows")
+    for k in ("B", "BH_own"):
+        if not np.corrcoef(a["S"][k][te], b["S"][k][te])[0, 1] > 0.999:
+            raise SystemExit("the two reader runs disagree on %s" % k)
+    S = {"B": a["S"]["B"], "BH_own": a["S"]["BH_own"], "H_own": a["S"]["H_own"]}
+    for who, e in (("other", a), ("falcon", b)):
+        S["BH_" + who], S["H_" + who] = e["S"]["BH_reader"], e["S"]["H_reader"]
+    return {"seed": a["seed"], "te": te, "S": S}
+
+
+def three_readers(out_dir):
+    """Own, the other model and Falcon as the source of the hidden states, on the same pairs."""
+    seeds, out = [int(s) for s in s99.canonical()["seeds"]], {}
+    for mo in s99.MODELS:
+        for ds in s99.DATASETS:
+            pp = [[part_path(out_dir, e, mo, ds, s) for e in READER_EXPS] for s in seeds]
+            if not all(os.path.exists(p) for q in pp for p in q):
+                continue
+            parts = [[pickle.load(open(p, "rb")) for p in q] for q in pp]
+            if len({str(x["inputs_sha256"]) for q in parts for x in q}) != 1:
+                raise SystemExit("%s/%s: parts were computed on different inputs" % (mo, ds))
+            es = [join_readers(q[0]["entries"][0], q[1]["entries"][0]) for q in parts]
+            base = parts[0][0]["base"]
+            draws = s99.Draws(base["pid"], s99.N_BOOT, seed=0)
+            Pt, Bt = map(list, zip(*[metrics(draws, e, base) for e in es]))
+            pairs = [("BH_falcon", "B"), ("BH_own", "BH_falcon"), ("BH_other", "BH_falcon"), ("BH_own", "BH_other"),
+                     ("H_own", "H_falcon"), ("H_other", "H_falcon")]
+            r = {"within": {a: 100 * float(np.mean([p[a]["within"] for p in Pt])) for a in Pt[0]},
+                 "contrasts": {"%s - %s" % q: s99.contrast(Pt, Bt, *q) for q in pairs}}
+            out["%s/%s" % (mo, ds)] = r
+            print("%s %s  %s" % (mo, ds, {a: round(v, 2) for a, v in r["within"].items()}))
+            for k, x in r["contrasts"].items():
+                print("   %-24s %+.2f [%+.2f, %+.2f]" % (k, x["delta"], x["ci90"][0], x["ci90"][1]))
+    json.dump(out, open(os.path.join(out_dir, "three_readers.json"), "w"), indent=1)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -279,13 +323,14 @@ def run_part(exp, mo, ds, data_dir, cross_dir, out_dir, seed, n_perm):
     own = [D["H"]]
     D["y"], D["pid"] = np.asarray(D["y"]), np.asarray(D["pid"])
     D["H"] = own.pop                             # hands the provider over once, so its raw states can be freed
-    if exp == "reader":
-        D["H_reader"] = lambda: provider(reader_feats(cross_dir, OTHER[mo], mo, ds, D["y"], D["pid"]))
+    if exp in READER_EXPS:
+        who = FALCON if exp == "falcon" else OTHER[mo]
+        D["H_reader"] = lambda: provider(reader_feats(cross_dir, who, mo, ds, D["y"], D["pid"]))
     print("[%s/%s] %s seed %d | %d answers | loaded in %.0fs" % (mo, ds, exp, seed, len(D["y"]), time.time() - t0),
           flush=True)
     entries = RUN[exp](D, s99.canonical(), seed, n_perm,
                        log=lambda s: print(s, flush=True))
-    rep = check_against_99(mo, ds, seed, entries[0], D["key"]) if exp == "reader" else None
+    rep = check_against_99(mo, ds, seed, entries[0], D["key"]) if exp in READER_EXPS else None
     if rep:
         print("  reproduces 99: %s" % json.dumps(rep), flush=True)
     r = {"exp": exp, "model_folder": mo, "dataset": ds, "seed": seed, "entries": entries, "inputs_sha256": dig,
@@ -320,7 +365,7 @@ def merge(exp, out_dir):
                         "parts_seconds": [p["elapsed_seconds"] for p in parts]})
             json.dump(res, open(os.path.join(out_dir, "%s_%s_%s.json" % (exp, mo, ds)), "w"), indent=1)
             fm = lambda x: "%+.2f [%+.2f, %+.2f]" % (x["delta"], x["ci90"][0], x["ci90"][1])
-            if exp == "reader":
+            if exp in READER_EXPS:
                 C = res["contrasts"]
                 print("%-22s %-10s B %.2f | own-B %s | reader-B %s | own-reader %s | both-reader %s | control %s" % (
                     mo, ds, res["readers"]["B"]["within"], fm(C["own_minus_B"]), fm(C["reader_minus_B"]),
@@ -482,6 +527,11 @@ def self_test():
     check(np.array_equal(e["S"]["BH_own"][e["te"]], ref["S"]["BH"][ref["te"]]) and np.array_equal(e["te"], ref["te"]),
           "B+H(own) is identical to 99's B+H")
 
+    e2 = run_reader_seed(prep(raw, H0)[0], c, 42, 0, log=quiet)[0]
+    j = join_readers(e, e2)
+    check(np.array_equal(j["S"]["BH_other"], e["S"]["BH_reader"], equal_nan=True)
+          and np.array_equal(j["S"]["BH_falcon"], e2["S"]["BH_reader"], equal_nan=True), "joined runs keep each reader's scores")
+
     ents = [x for s in (42, 0) for x in run_labels_seed(D, c, s, log=quiet, fracs=(0.01, 0.25, 1.0), repeats=2)]
     m = merge_labels(b, ents, 400)
     check("within" not in m["shares"]["0.01"] and m["shares"]["0.01"]["skipped"] == 4, "a share with too few mixed questions is skipped")
@@ -528,7 +578,8 @@ def main():
     if not a.exp:
         p.error("--exp is required")
     if a.merge:
-        return merge(a.exp, a.out_dir)
+        merge(a.exp, a.out_dir)
+        return three_readers(a.out_dir) if a.exp == "falcon" else None
     if a.part is None or not (a.model_folder and a.dataset):
         p.error("--part, --model_folder and --dataset are required")
     run_part(a.exp, a.model_folder, a.dataset, a.data_dir, a.cross_dir, a.out_dir, a.part, a.n_perm)
