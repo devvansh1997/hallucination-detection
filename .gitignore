@@ -246,3 +246,4 @@ slurm_logs/
 results/probability_access/
 results/matched_readers/
 results/reader_grid/
+results/lotus_depth/
