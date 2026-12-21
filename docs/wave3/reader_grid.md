@@ -84,4 +84,8 @@ scheduler IDs in `results/reader_grid/jobs` and skips existing submissions.
    Failures are recorded, never silently folded into a partial average.
 4. Check `results/reader_grid/` and `slurm_logs/rg-*` for results and diagnostics.
    The GPU time limits total 19.5 hours. The CPU fit limits total 6,240 core-hours.
-   The controller requests one CPU for up to 72 hours. Queuing time is separate.
+   The controller requests one CPU for up to six days to accommodate queue delays.
+   It checks the shared status files every three minutes and writes changes to
+   `progress.json`. It writes `summary.json` only after all fits pass. A missing
+   completion file at the deadline leaves the affected work incomplete. Inspect
+   the logs before restarting the controller. Already released fits run independently.

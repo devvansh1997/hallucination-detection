@@ -78,7 +78,7 @@ queue() {
     n=$((n+1))
 }
 if [[ $stage == control ]]; then
-    queue rg-control 1 16G 3-00:00:00 108_reader_grid_control.py --run
+    queue rg-control 1 16G 6-00:00:00 108_reader_grid_control.py --run
 else
     for ds in "${datasets[@]}"; do
         cpus=12; mem=64G; tm=03:30:00; writers=("$l" "$f" "$q")

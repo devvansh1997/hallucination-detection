@@ -9,6 +9,7 @@ submit script (planned for after the January 2027 deadline).
 - **History of every session and decision:** `docs/PROJECT_LOG.md`.
 - **New to the code:** `docs/ONBOARDING.md`, then `docs/HANDOFF_METHODS.md`.
 - The [TruthfulQA probability access pilot](docs/wave3/probability_access.md) and [matched reader follow-up](docs/wave3/matched_readers.md) build on the designs in `docs/wave2/`.
+- The [four-dataset reader grid](docs/wave3/reader_grid.md) tests answer selection across three writers and three readers.
 
 ## How to read a script
 
@@ -71,6 +72,9 @@ queues the cluster jobs for one script; see "Cluster" below.
 | 3 | `103_follow_probability_access.py` | verify the two Newton outputs locally and submit the approved Stokes wave once |
 | 3 | `104_matched_readers.py` | extract the missing LLaMA layers and Instruct probabilities on the original answers |
 | 3 | `105_matched_reader_value.py` | compare readers at matched layer depth with all three sets of confidence features |
+| 3 | `106_reader_grid.py` | score existing answers and extract missing matched layers on Newton |
+| 3 | `107_reader_grid_fit.py` | fit the shared baseline and three readers and aggregate held-out scores |
+| 3 | `108_reader_grid_control.py` | validate each dataset, release its Stokes fits and merge the full grid |
 
 ## Cluster
 
