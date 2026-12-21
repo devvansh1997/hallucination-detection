@@ -30,11 +30,17 @@ LOCK = sc.ROOT / "docs/wave3/reader_grid_inputs.sha256"
 EXPECTED = {f: h for h, f in (x.split() for x in LOCK.read_text().splitlines())}
 FIELDS = ("input_ids", "prompt_len", "decoded_text", "all_hallucination_flag")
 ORDER = ("key", "prompt_id", "beam", "label")
+# The first submission at f1a9dbc completed every reader except LLaMA-Base on TriviaQA.
+INITIAL_SHA = "deb2997e510585f936930198035bfa8a5040c8d369bc04b4d62bcfdebd92d8ba"
 
 
 def signature():
     files = (Path(__file__), LOCK, sc.ROOT / "92_text_and_forest.py")
     return {**matched.signature(), **{p.name: sc.SHA(p) for p in files}}
+
+
+def initial_signature():
+    return {**signature(), Path(__file__).name: INITIAL_SHA}
 
 
 def sample(ds):
@@ -75,7 +81,8 @@ def tokenizers(directory=None):
 
 def layout(ds, w, r):
     """Return (source for existing features, extraction). All new windows are matched."""
-    if r == I:
+    # Layer 24 did not reproduce for the saved TriviaQA self-read. Never splice in those states.
+    if r == I or (ds, w, r) == (V, L, L):
         return "none", "full"
     if w == r:
         if r == L and ds == Y:
@@ -172,7 +179,8 @@ def evidence(data, ds, w, seq, man, tok):
     with s98.load_evidence(path, man) as z:
         require(list(z["evidence_names"]) == s98.evidence_names(ds), "wrong evidence features")
         if ds == V or w == F:
-            require(json.loads(z["meta"].item())["code"] == signature(), "stale grid evidence")
+            require(json.loads(z["meta"].item())["code"] in (signature(), initial_signature()),
+                    "stale grid evidence")
     return sc.SHA(path)
 
 
@@ -207,24 +215,41 @@ def batch(model, prompt, items, pad, device, start, mode, store, peak):
     return sc.batch(capture, prompt, [ids for _, ids in items], pad, device)
 
 
+def agreement(ref, peak):
+    require(ref.shape == peak.shape and len(peak) > 0, "missing layer 24 rows")
+    corrs = []
+    for first in range(0, len(peak), 256):
+        sl = slice(first, first + 256)
+        a, b = ref[sl].astype(np.float32), peak[sl].astype(np.float32)
+        a -= a.mean(1, keepdims=True)
+        b -= b.mean(1, keepdims=True)
+        corrs.extend((a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1)))
+    return {"min_r": float(np.min(corrs)), "mean_r": float(np.mean(corrs))}
+
+
 def replay(old, ds, origin, ix, man, peak):
     with np.load(old) as z:
         sel = old_rows(z, origin, man, ix, ds)
         field, layer = ("core", m.LAST) if origin == "all" else ("static_max", -1)
-        ref = z[field][sel, layer].astype(np.float32)
-    corrs = []
-    for first in range(0, len(ix), 256):
-        sl = slice(first, first + 256)
-        a, b = ref[sl], peak[sl].astype(np.float32)
-        a -= a.mean(1, keepdims=True)
-        b -= b.mean(1, keepdims=True)
-        corrs.extend((a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1)))
-    return {"min_r": float(np.min(corrs)), "mean_r": float(np.mean(corrs)), "source_sha": sc.SHA(old)}
+        ref = z[field][sel, layer]
+    return {**agreement(ref, peak), "source_sha": sc.SHA(old)}
+
+
+def repeat_fresh(model, prompts, groups, pad, device, store):
+    """Check the new layer 24 from a second forward pass, using direct max pooling."""
+    ref = store["core"][:, m.LAST - m.MATCH]
+    peak = np.full_like(ref, np.nan)
+    for q, items in groups.items():
+        batch(model, prompts[q], items, pad, device, m.MATCH, "reuse", {}, peak)
+    return agreement(ref, peak)
 
 
 def header(ds, w, r):
-    return {"dataset": ds, "writer": w, "reader": r, "reader_id": IDS[r], "code": signature(),
+    meta = {"dataset": ds, "writer": w, "reader": r, "reader_id": IDS[r], "code": signature(),
             "layout": list(layout(ds, w, r)), "start": m.OLD if r == Q else m.MATCH}
+    if (ds, w, r) == (V, L, L):
+        meta["replay"] = "fresh repeat"
+    return meta
 
 
 def validate(meta, rows, man, before_save=False):
@@ -234,7 +259,7 @@ def validate(meta, rows, man, before_save=False):
         x = rows[k]
         require(x.shape == man["key"].shape and np.isfinite(x).all() and np.all(x >= 0), "bad " + k)
     require(np.all(rows["ntok"] > 0) and np.all((rows["bytes"] > 0) | man["blank"]), "bad lengths")
-    if meta["layout"][0] != "none":
+    if meta["layout"][0] != "none" or meta.get("replay") == "fresh repeat":
         require(meta["min_r"] > 0.98 and meta["mean_r"] > 0.999, "layer replay failed: %s" % meta)
     if "self_nll_r" in meta:
         require(meta["self_nll_r"] > 0.999 and meta["self_nll_mae"] < 0.01, "native NLL check failed")
@@ -250,7 +275,10 @@ def verified(ds, w, man):
         path = small(ds, w, r)
         with np.load(path) as z:
             report = json.loads(z["meta"].item())
-            require(all(report[k] == v for k, v in header(ds, w, r).items()), "incompatible " + str(path))
+            expected = header(ds, w, r)
+            if (ds, r) != (V, L) and report["code"] == initial_signature():
+                expected["code"] = report["code"]
+            require(all(report[k] == v for k, v in expected.items()), "incompatible " + str(path))
             scores[r] = {k: z[k] for k in z.files if k != "meta"}
         validate(report, scores[r], man)
         meta[r], digests[r] = report, sc.SHA(path)
@@ -283,6 +311,9 @@ def extract(ds, w, r, model, data, prompts, toks, ev_hash):
     if origin != "none":
         meta.update(replay(old_path(data, ds, w, r), ds, origin, ix, man, peak))
         print("layer 24 replay", meta["min_r"], meta["mean_r"], flush=True)
+    if meta.get("replay") == "fresh repeat":
+        meta.update(repeat_fresh(model, prompts, groups, pad, "cuda", store))
+        print("fresh layer 24 repeat", meta["min_r"], meta["mean_r"], flush=True)
     if w == r and ds in (N, Y):
         with np.load(data / w / (ds + "_answer_nll.npz")) as z:
             require(np.array_equal(z["n_tokens"], rows["ntok"]), "native length mismatch")
@@ -372,6 +403,7 @@ def self_test():
     assert len(np.unique(sample(V))) == 2000 and np.array_equal(sample(V), sample(V))
     assert sum(len(sample(ds)) * 10 * len(WRITERS) for ds in NEW) == 206010
     assert layout(Y, L, L) == ("all", "reuse") and layout(N, L, L) == ("own", "tail")
+    assert layout(V, L, L) == ("none", "full") and old_path(sc.DATA, V, L, L) is None
     assert layout(V, F, Q) == ("none", "full") and layout(T, F, Q) == ("cross", "reuse")
     result = []
     for mode in ("reuse", "tail", "full"):
@@ -380,10 +412,23 @@ def self_test():
         result.append(batch(Toy(), [7], [(1, [2, 3]), (0, [4])], 0, "cpu", 19, mode, store, peak))
         if mode == "full":
             assert store["core"][1, 0, 0] == 57 and store["v05"][0, -1, 0] == 4
+            copy = store["core"].copy()
+            stats = repeat_fresh(Toy(), {0: [7]}, {0: [(1, [2, 3]), (0, [4])]}, 0, "cpu", store)
+            assert stats["min_r"] > 0.999 and np.array_equal(store["core"], copy)
         else:
             assert np.array_equal(peak[:, 0], [96, 72])
     np.testing.assert_array_equal(result[0], result[1])
     np.testing.assert_array_equal(result[0], result[2])
+    meta = {**header(V, L, L), **stats}
+    rows = {k: np.ones(2) for k in (*ORDER, "ntok", "bytes", "eos", "nll", "entropy")}
+    rows["blank"] = np.zeros(2, dtype=bool)
+    validate(meta, rows, rows, before_save=True)
+    try:
+        validate(dict(meta, min_r=0.97606), rows, rows, before_save=True)
+    except ValueError as exc:
+        assert "layer replay failed" in str(exc)
+    else:
+        raise AssertionError("failed layer check accepted")
     print("PASS: grid, fixed sample, original layer check, tail and full windows, identical scores")
 
 

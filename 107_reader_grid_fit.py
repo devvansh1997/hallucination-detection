@@ -22,6 +22,7 @@ COLUMNS = ("baseline", *ARMS.values())
 SEEDS = prev.SEEDS
 REPLICATION = (g.Y, g.N, g.V)
 SHORT = {g.T: "tqa", g.Y: "tydi", g.N: "nq", g.V: "triv"}
+INITIAL_SHA = "7ccf939486f1226caa35b2abf85e4bb5d22f7c3eab09bcf8a4ec07547c03a9d8"
 
 
 def signature():
@@ -40,6 +41,15 @@ def part(ds, w, seed):
 
 def gate(ds):
     return g.OUT / ds / "verified.json"
+
+
+def approval(ds):
+    """Pin the original 35 completed fits to their exact code and dataset receipts."""
+    approved = json.loads(gate(ds).read_text())
+    initial = {**g.initial_signature(), Path(__file__).name: INITIAL_SHA}
+    require(approved["code"] == signature() or (ds != g.V and approved["code"] == initial),
+            "incompatible verification record for " + ds)
+    return approved
 
 
 def text_inputs(ev, texts, man, scores, w):
@@ -152,10 +162,12 @@ def run(data, ds, w, seed):
 
 
 def read_part(ds, w, seed, man, hashes):
+    approved = approval(ds)
+    require(approved["receipts"][w] == hashes, "different reader receipts")
     with np.load(part(ds, w, seed)) as z:
         rep = json.loads(z["meta"].item())
         require((rep["dataset"], rep["writer"], rep["seed"]) == (ds, w, seed) and
-                rep["code"] == signature() and rep["receipts"] == hashes, "mixed fit versions")
+                rep["code"] == approved["code"] and rep["receipts"] == hashes, "mixed fit versions")
         _, te = prev.split(man["prompt_id"], man["label"], seed)
         require(np.array_equal(z["te"], te), "different split")
         for k in g.ORDER:
@@ -250,7 +262,8 @@ def merge(data):
                 details[key][ds][w] = {**describe(avg), "splits": splits[key], "reused": pilot,
                                        "answers": len(man["key"]), "blank": int(man["blank"].sum())}
             print(ds, w, details["all"][ds][w]["top1"]["q_minus_i"], flush=True)
-    result = {"code": signature(), "draws": s99.N_BOOT, "metric": "first choice, Qwen minus LLaMA-Instruct",
+    result = {"code": signature(), "grid_fit_code": {ds: approval(ds)["code"] for ds in g.NEW},
+              "draws": s99.N_BOOT, "metric": "first choice, Qwen minus LLaMA-Instruct",
               **{k: {"cells": details[k], **aggregate(values[k])} for k in subsets}}
     publish(g.OUT / "summary.json", result)
     print("primary", result["all"]["primary"], "excluding blanks", result["nonblank"]["primary"], flush=True)

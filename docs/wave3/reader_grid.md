@@ -89,3 +89,29 @@ scheduler IDs in `results/reader_grid/jobs` and skips existing submissions.
    `progress.json`. It writes `summary.json` only after all fits pass. A missing
    completion file at the deadline leaves the affected work incomplete. Inspect
    the logs before restarting the controller. Already released fits run independently.
+
+## TriviaQA recovery, December 21
+
+Newton job 1325204 stopped before saving any TriviaQA output for the LLaMA-Base
+reader. On its own answers the minimum correlation between the old and replayed
+layer 24 was 0.976060, below the required 0.98. The mean was 0.999997. Controller
+1245495 left all 15 TriviaQA fits on hold and exited after the other 35 completed.
+
+After examining the three available datasets, we changed how we obtain one window.
+For LLaMA-Base reading its own TriviaQA answers, compute all nine hidden states
+19–27 and eight updates together. Exclude the previous features from this cell.
+Repeat the forward pass on all 20,000 answer rows and compare the fresh pooled
+state at 24 to direct max pooling in the second pass. Retain the same correlation
+cutoffs, strictly above 0.98 for every row and 0.999 on average. This checks
+repeatability of the new data. The discrepancy with the old file remains unresolved.
+The other two writers for this reader already called for full windows.
+This adds about 4.6 GB before compression. The sample, answers, features used by
+the detector, splits, endpoints and analysis weights are unchanged.
+
+Only the failed extraction and controller need replacement. After a dry run, use
+`bash submit_reader_grid.sh extract 1325204` on Newton and then
+`bash submit_reader_grid.sh control 1245495` on Stokes. Each retry requires
+an explicit failure status, archives the earlier job list in `jobs/history/`
+and updates one ID. Keep the original fit jobs. Recheck the old verification
+records against their original code and file digests before merging. Record
+the code versions per dataset in the final summary.

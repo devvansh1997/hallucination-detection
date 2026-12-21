@@ -40,6 +40,9 @@ def verify(ds):
     g.require(len(hashes) == len(g.NEW[ds]) * len(g.READERS), "missing reader receipts")
     items = iter(hashes)
     receipts = {w: {r: next(items) for r in g.READERS} for w in g.NEW[ds]}
+    if fit.gate(ds).exists():
+        g.require(fit.approval(ds)["receipts"] == receipts, "changed reader receipts for " + ds)
+        return
     fit.publish(fit.gate(ds), {"code": fit.signature(), "receipts": receipts})
 
 

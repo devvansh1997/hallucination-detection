@@ -3,11 +3,13 @@
 set -euo pipefail
 die() { echo "$*" >&2; exit 1; }
 stage=${1:-}
+retry=${2:-}
 case "$stage" in
     extract) cluster=newton ;;
     fit|control) cluster=stokes ;;
-    *) die "usage: $0 extract | fit | control" ;;
+    *) die "usage: $0 extract | fit | control [failed_job_id]" ;;
 esac
+[[ $# -le 2 && ( -z $retry || ( $stage != fit && $retry =~ ^[0-9]+$ ) ) ]] || die "invalid retry"
 dry=${DRY:-0}
 [[ $dry == 0 || $dry == 1 ]] || die "invalid DRY"
 [[ -z ${SLURM_JOB_ID:-} && ${CONDA_DEFAULT_ENV:-base} == base ]] || die "submit from a plain login shell"
@@ -34,7 +36,7 @@ for ds in "${datasets[@]}"; do
     for w in "$q" "$l" "$f"; do need "$data/$w/${ds}_sequences_v1.pt"; done
     if [[ $ds != truthfulqa ]]; then
         for w in "$q" "$l"; do
-            need "$data/$w/${ds}_phase2_features.npz"
+            if [[ $ds != triviaqa || $w != "$l" ]]; then need "$data/$w/${ds}_phase2_features.npz"; fi
             if [[ $ds != triviaqa ]]; then
                 need "$data/$w/${ds}_text_evidence.npz"
                 need "$data/$w/${ds}_answer_nll.npz"
@@ -59,9 +61,20 @@ if [[ $dry == 0 ]]; then
     touch "$out/$stage.tsv"
     active=$(squeue -h -u "$USER" -o %j)
 fi
+registry="$out/$stage.tsv"
+if [[ -n $retry ]]; then
+    need "$registry"
+    retry_name=$(awk -F '\t' -v jid="$retry" '$2 == jid {print $1}' "$registry")
+    [[ $retry_name == rg-control && $stage == control ||
+       $retry_name =~ ^rg-x-(triv|tqa|nq|tydi)-[qli]$ && $stage == extract ]] || die "unknown job $retry"
+    marker="$out/${retry_name}_$retry.status"
+    need "$marker"
+    [[ $(< "$marker") =~ ^[1-9][0-9]*$ ]] || die "refusing retry without a recorded failure"
+fi
 n=0
 queue() {
     local name=$1 cpus=$2 mem=$3 tm=$4 jid
+    if [[ -n $retry && $name != "$retry_name" ]]; then return; fi
     shift 4
     local args=(--parsable --account=sibrahim -p normal --mem="$mem" --cpus-per-task="$cpus"
                 --time="$tm" --job-name="$name" --export=ALL)
@@ -69,12 +82,23 @@ queue() {
     if [[ $stage == fit ]]; then args+=(--hold); fi
     args+=(slurm/reader_grid.slurm "$@")
     if [[ $dry == 1 ]]; then printf 'sbatch %s\n' "${args[*]}"; return; fi
-    if grep -q "^$name[[:space:]]" "$out/$stage.tsv"; then echo "already submitted $name"; return; fi
+    if [[ -z $retry ]] && grep -q "^$name[[:space:]]" "$registry"; then echo "already submitted $name"; return; fi
     if grep -Fxq "$name" <<< "$active"; then die "unrecorded active job $name"; fi
+    if [[ -n $retry ]]; then
+        mkdir -p "$out/history"
+        local prior="$out/history/${stage}_$retry.tsv"
+        if [[ -e $prior ]]; then cmp "$registry" "$prior"; else cp -p "$registry" "$prior"; fi
+    fi
     jid=$(sbatch "${args[@]}")
     jid=${jid%%;*}
     [[ $jid =~ ^[0-9]+$ ]] || die "unexpected job ID for $name"
-    printf '%s\t%s\n' "$name" "$jid" | tee -a "$out/$stage.tsv"
+    if [[ -n $retry ]]; then
+        printf '%s\t%s\n' "$name" "$jid"
+        awk -F '\t' -v old="$retry" -v new="$jid" 'BEGIN {OFS=FS} $2==old {$2=new} {print}' "$registry" > "$registry.tmp"
+        mv "$registry.tmp" "$registry"
+    else
+        printf '%s\t%s\n' "$name" "$jid" | tee -a "$registry"
+    fi
     n=$((n+1))
 }
 if [[ $stage == control ]]; then
