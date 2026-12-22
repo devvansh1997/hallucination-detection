@@ -19,8 +19,11 @@ LOCK = sc.ROOT / "docs/wave3/reader_grid_inputs.sha256"
 FROZEN = {f: h for h, f in (line.split() for line in LOCK.read_text().splitlines())}
 MODELS = {m["folder"][0]: m["folder"] for m in sc.CONFIG["models"]
           if m["folder"] + "/truthfulqa_sequences_v1.pt" in FROZEN}
-DATASETS = {"t": "truthfulqa", "y": "tydiqa_gp"}
-CELLS = [m + d for m in ("q", "l", "f") for d in DATASETS]
+DATASETS = {"t": "truthfulqa", "y": "tydiqa_gp", "n": "nq_open"}
+SIZES = {"t": 817, "y": 440, "n": 3610}
+ORIGINAL = [m + d for m in "qlf" for d in "ty"]
+NQ = [m + "n" for m in "qlf"]
+CELLS = ORIGINAL + NQ
 require(set(MODELS) == set("qlf") and set(DATASETS.values()) <=
         {d["name"] for d in sc.CONFIG["datasets"]}, "check model and dataset config")
 
@@ -39,7 +42,7 @@ def source(cell, data=sc.DATA):
     man = sc.s97.build_manifest(seq)
     p, y = man["prompt_id"], man["label"]
     q, counts = np.unique(p, return_counts=True)
-    require(np.array_equal(q, np.arange({"t": 817, "y": 440}[cell[1]]))
+    require(np.array_equal(q, np.arange(SIZES[cell[1]]))
             and np.all(counts == sc.BEAMS) and np.all(man["n_tokens"] > 0)
             and np.isin(y, [0, 1]).all(), "row coverage or labels: " + rel)
     known = np.bincount(p, weights=(y == 0)) > 0
@@ -108,7 +111,9 @@ def extract(cell):
     require(not main_path(BASE, cell).exists() and not dst.exists(), "features already exist")
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
-        pool.run(ds, m, str(sc.DATA), tmp, "cuda", "bfloat16", 24, None, 25, pool.STREAMS)
+        # Largest NQ-Open tensor set is 46.1 GiB in RAM on Falcon-H1.
+        limit_gib = 52 if cell in NQ else 24
+        pool.run(ds, m, str(sc.DATA), tmp, "cuda", "bfloat16", limit_gib, None, 25, pool.STREAMS)
         p = main_path(Path(tmp), cell)
         meta = json.loads(p.with_suffix(".json").read_text())
         require(meta["n_beams"] == len(man["label"]) and meta["n_empty_completions"] == 0
@@ -122,12 +127,21 @@ def extract(cell):
 def wait_newton(cell, job):
     """Slurm clusters share files but do not share job IDs or dependencies."""
     status = OUT / "jobs" / ("ld-x-%s_%d.status" % (cell, job))
-    deadline = time.monotonic() + 47 * 3600
+    deadline = time.monotonic() + (119 if cell in NQ else 47) * 3600
     while not status.exists():
         require(time.monotonic() < deadline, "Newton completion marker timeout")
         time.sleep(45)
     require(status.read_text().strip() == "0", "Newton failed: " + str(job))
     require(main_path(EXTRA, cell).is_file(), "no atomic feature publication")
+    if cell in NQ:
+        meta = json.loads(main_path(EXTRA, cell).with_suffix(".json").read_text())
+        m, ds = names(cell)
+        require(meta["sequence_sha256"] == FROZEN[m + "/" + ds + "_sequences_v1.pt"]
+                and meta["extraction_sha256"] == sc.SHA(Path(pool.__file__))
+                and meta["model_folder"] == m and meta["dataset"] == ds
+                and meta["n_beams"] == SIZES["n"] * sc.BEAMS
+                and meta["n_empty_completions"] == 0 and not any(meta["nonfinite_entries"].values()),
+                "invalid NQ extraction metadata")
 
 
 def main():

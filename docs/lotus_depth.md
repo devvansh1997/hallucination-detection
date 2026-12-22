@@ -32,3 +32,32 @@ bash submit_lotus_depth.sh fit
 ```
 
 Set DRY=1 to preview either submission. The registry prevents repeat submission of recorded jobs on an ordinary rerun. Inspect failures before resubmitting any affected stage.
+
+## NQ-Open extension · December 21, 2026
+
+This follow-up was requested after the first Qwen and LLaMA results on TruthfulQA and TyDiQA-GP. Report it separately from the original six-cell estimate. Freeze the same contrast, layer indices, rank prefixes, classifiers, tuning, and five split seeds on NQ-Open before inspecting any new scores. The extension estimate equally weights the three NQ-Open models. Use the same 3,000 question bootstrap draws across all model comparisons on this dataset.
+
+Use the pinned generations for all 3,610 questions per model and all ten answers per question. For this dataset, 108,300 answer rows enter the three comparisons. Verify input hashes, known-question flags and answer identities. No generation or downloads are needed. The assigned training and test rows vary between models because the split depends on whether the model produced a correct answer.
+
+| Model | Known questions | Training answers per split | Test answers per split | Mixed test questions per split |
+|---|---:|---:|---:|---:|
+| Qwen2.5-7B-Instruct | 360 | 2,700 | 33,400 | 85–88 |
+| LLaMA-3.1-8B Base | 1,267 | 9,500 | 26,600 | 308–312 |
+| Falcon-H1-7B Base | 1,232 | 9,240 | 26,860 | 298–303 |
+
+Qwen has fewer informative questions for within-question ranking and top-choice accuracy. Always report its intervals and keep the same comparisons. Differences between checkpoints can also reflect their answer sets, label distributions and training sizes.
+
+### Independent execution
+
+Use the shared sibling checkout `hallucination-detection-nq` on branch `lotus-nq-open`. Earlier jobs check their original checkout for changes to Python files. The two checkouts share input directories and have independent logs and reports. Run each command from the NQ-Open checkout.
+
+```bash
+# Newton
+git pull --ff-only
+bash submit_lotus_depth.sh nq-extract
+# Stokes
+git pull --ff-only
+bash submit_lotus_depth.sh nq-fit
+```
+
+Newton extracts one full set per model into the shared data-lotus-depth directory. The storage estimate before compression is 125.4 GiB total. Each Stokes wait job verifies the corresponding completion marker and metadata, timing out after 119 hours. Seed 42 must succeed before the other four fits for that model can start. The final job depends on all 15 fits and writes results/lotus_depth/nq_summary.md and nq_summary.json. An incomplete run writes nq_partial files with missing seeds explicitly listed, omits the overall estimate and exits nonzero. The job registries are nq-extract.tsv and nq-fit.tsv under results/lotus_depth/jobs.

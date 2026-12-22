@@ -1,4 +1,5 @@
 """Merge complete LOTUS comparisons with paired question-level bootstrap intervals."""
+import argparse
 import importlib
 import json
 import os
@@ -99,9 +100,10 @@ def publish(path, text):
     os.replace(temp, path)
 
 
-def report():
+def report(nq=False):
     tables, complete, missing = {}, [], {}
-    for cell in inp.CELLS:
+    cells = inp.NQ if nq else inp.ORIGINAL
+    for cell in cells:
         absent = [s for s in fit.SEEDS if not fit.part(cell, s).exists()]
         if absent:
             missing[cell] = absent
@@ -113,11 +115,11 @@ def report():
         complete.append(res)
     if not missing:
         tables["overall"] = contrasts({k: np.mean([a[k] for a in complete], axis=0) for k in complete[0]})
-    result = dict(tables=tables, missing=missing, cells={c: inp.names(c) for c in inp.CELLS},
+    result = dict(tables=tables, missing=missing, cells={c: inp.names(c) for c in cells},
                   n_boot=BOOT, primary="896_rf_pooled.interaction", units="percentage points")
-    path = inp.OUT / ("partial" if missing else "summary")
+    path = inp.OUT / (("nq_" if nq else "") + ("partial" if missing else "summary"))
     publish(path.with_suffix(".json"), json.dumps(result, indent=2, allow_nan=False))
-    lines = ["# LOTUS and flattened PCA", "",
+    lines = ["# LOTUS and flattened PCA" + (" on NQ-Open" if nq else ""), "",
              "The main result uses 896 features and the paper's random forest. All scores are in percentage points. "
              "The interaction is the all-block LOTUS minus PCA gap less the window gap. "
              "Intervals are paired 95% question bootstrap intervals conditional on the fitted models.", ""]
@@ -128,7 +130,8 @@ def report():
                       "| Checkpoint and dataset | Window LOTUS | Window PCA | All LOTUS | All PCA | All gap [95%] | Interaction [95%] |",
                       "|---|---:|---:|---:|---:|---:|---:|"])
         for cell, table in tables.items():
-            name = "Six-cell average" if cell == "overall" else " / ".join(inp.names(cell))
+            overall = "NQ-Open three-model average" if nq else "Six-cell average"
+            name = overall if cell == "overall" else " / ".join(inp.names(cell))
             numbers = []
             for key in ("window_lotus", "window_pca", "all_lotus", "all_pca", "all_gap", "interaction"):
                 item = table[section][key]
@@ -145,4 +148,6 @@ def report():
 
 
 if __name__ == "__main__":
-    report()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--nq-open", action="store_true")
+    report(nq=parser.parse_args().nq_open)
