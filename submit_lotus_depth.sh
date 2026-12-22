@@ -58,7 +58,8 @@ if [[ $stage == extract ]]; then
         for c in qn ln fn; do
             export ENV_NAME=hal-det
             if [[ $c == fn ]]; then export ENV_NAME=hal-det-h1; fi
-            queue "ld-x-$c" 6 112G 06:00:00 "" 109_lotus_depth_inputs.py extract "$c"
+            # Newton's single-GPU limit is 95442 MiB. Peak feature storage is 46.1 GiB.
+            queue "ld-x-$c" 6 90G 06:00:00 "" 109_lotus_depth_inputs.py extract "$c"
         done
         exit 0
     fi

@@ -66,6 +66,7 @@ class DepthTests(unittest.TestCase):
             x = stages["nq-extract"][i]
             self.assertIn("109_lotus_depth_inputs.py extract " + cell, x)
             self.assertIn("--gres=gpu:1", x)
+            self.assertIn("--mem=90G", x)
             chunk = stages["nq-fit"][6*i:6*i+6]
             self.assertIn(" wait " + cell + " --job ", chunk[0])
             for j, seed in enumerate(fit.SEEDS):
