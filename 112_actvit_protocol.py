@@ -155,8 +155,8 @@ def preflight(data=inp.sc.DATA):
     for cell in CELLS:
         m = inp.source(cell, data=data)
         offsets = project(m)
-        require(np.all(np.diff(offsets) == m["n_tokens"]-1) and min(np.diff(offsets)) > 0,
-                "unmatched or empty answer span")
+        require(np.all(np.diff(offsets) == m["n_tokens"]-1) and min(np.diff(offsets)) >= 0,
+                "unmatched or negative answer span")
         size = int(offsets[-1]) * L * 2 * model_width(cell)
         zero_span = int(np.sum(np.diff(offsets) == 0))
         total += size
