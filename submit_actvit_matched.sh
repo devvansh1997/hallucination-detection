@@ -5,15 +5,17 @@ cd "$(dirname "$0")"
 die() { echo "$*" >&2; exit 1; }
 stage=${1:-profile}
 mode=${2:---dry-run}
-[[ $# -le 2 && ( $stage == profile || $stage == study ) &&
+[[ $# -le 2 && ( $stage == profile || $stage == study || $stage == controls ) &&
    ( $mode == --dry-run || $mode == --submit ) ]] ||
-    die "usage: bash submit_actvit_matched.sh [profile|study] [--dry-run|--submit]"
+    die "usage: bash submit_actvit_matched.sh [profile|study|controls] [--dry-run|--submit]"
 export HD_REPO="$PWD" AV_COMMIT=$(git rev-parse HEAD)
 out=results/actvit_matched
 reg=$out/jobs/$stage.tsv
 if [[ $mode == --submit ]]; then
     [[ -z ${SLURM_JOB_ID:-} && ${CONDA_DEFAULT_ENV:-base} == base ]] || die "use a plain login shell"
-    [[ $(scontrol show config | awk '$1=="ClusterName"{print $3}') == newton ]] || die "run on Newton"
+    cluster=newton
+    if [[ $stage == controls ]]; then cluster=stokes; fi
+    [[ $(scontrol show config | awk '$1=="ClusterName"{print $3}') == "$cluster" ]] || die "run on $cluster"
     git ls-files --error-unmatch 112_actvit_protocol.py 113_actvit_search.py 114_actvit_report.py 115_actvit_lotus.py \
         slurm/actvit_matched.slurm submit_actvit_matched.sh >/dev/null
     git diff --quiet HEAD -- '*.py' config.yaml slurm/'*.slurm' docs/wave3/reader_grid_inputs.sha256 \
@@ -41,6 +43,14 @@ if [[ $mode == --submit ]]; then
             [[ ! -e "$out/$cell/states.npy" && ! -e "$out/$cell/matched.npz" ]] ||
                 die "$cell already has extraction products"
         done
+    elif [[ $stage == controls ]]; then
+        # The two schedulers have separate job databases and share the same checkout.
+        awk -v sha="$AV_COMMIT" '
+            NF!=3 || $2!~/^[0-9]+$/ || $3!=sha || names[$1]++ || ids[$2]++ {bad=1}
+            $1~/^av-ex-[ql][ty]$/ {ex++}
+            $1~/^av-[ql][ty]-(42|0|1|2|3)$/ {fit++}
+            END {exit (bad || NR!=24 || ex!=4 || fit!=20)}
+        ' "$out/jobs/study.tsv" || die "missing or inconsistent Newton jobs"
     else
         [[ ! -e $out/profile.json ]] || die "profile already exists"
     fi
@@ -51,7 +61,9 @@ next=1000
 queue() {
     local name=$1 gpu=$2 mem=$3 clock=$4 dep=$5
     shift 5
-    local args=(--parsable --account=sibrahim -p normal --cpus-per-task=6 --mem="$mem"
+    local cpus=6
+    if [[ $name == av-wait-* ]]; then cpus=1; fi
+    local args=(--parsable --account=sibrahim -p normal --cpus-per-task="$cpus" --mem="$mem"
                 --time="$clock" --job-name="$name" --export=ALL)
     if [[ $gpu == 1 ]]; then args+=(--gres=gpu:1 --constraint=h100 --exclude=evc103,evc26); fi
     if [[ -n $dep ]]; then args+=(--dependency="afterok:$dep" --kill-on-invalid-dep=yes); fi
@@ -72,7 +84,19 @@ if [[ $stage == profile ]]; then
     queue av-profile 1 48G 00:20:00 "" 113_actvit_search.py profile
     exit 0
 fi
-final=()
+if [[ $stage == controls ]]; then
+    queue av-wait-ex 0 1G 6-00:00:00 "" wait-newton extract
+    ready=$job
+    queue av-wait-act 0 1G 6-00:00:00 "$ready" wait-newton search
+    final=("$job")
+    for cell in qy ly qt lt; do
+        queue "av-lotus-$cell" 0 96G 12:00:00 "$ready" 115_actvit_lotus.py --cell "$cell"
+        final+=("$job")
+    done
+    deps=$(IFS=:; echo "${final[*]}")
+    queue av-report 0 24G 00:45:00 "$deps" 114_actvit_report.py
+    exit 0
+fi
 extractions=()
 for cell in qy ly qt lt; do
     queue "av-ex-$cell" 1 96G 04:00:00 "" 112_actvit_protocol.py extract --cell "$cell"
@@ -81,12 +105,7 @@ done
 # Require the incremental checks and complete feature sets from both generators on both tasks.
 ready=$(IFS=:; echo "${extractions[*]}")
 for cell in qy ly qt lt; do
-    queue "av-lotus-$cell" 0 96G 12:00:00 "$ready" 115_actvit_lotus.py --cell "$cell"
-    final+=("$job")
     for seed in 42 0 1 2 3; do
         queue "av-$cell-$seed" 1 64G 08:00:00 "$ready" 113_actvit_search.py fit --cell "$cell" --seed "$seed"
-        final+=("$job")
     done
 done
-deps=$(IFS=:; echo "${final[*]}")
-queue av-report 0 24G 00:45:00 "$deps" 114_actvit_report.py

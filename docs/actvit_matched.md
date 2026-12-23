@@ -22,7 +22,7 @@ Use this experiment only to compare detectors under a shared ten-answer protocol
 
 ## Execution
 
-The repository sits beside the pinned ACT-ViT checkout and the existing data folder. The 20 original LOTUS files belong in results/lotus_depth/{qt,qy,lt,ly}/split_*.npz. No source models are downloaded. The ACT-ViT dependencies are vit-pytorch 1.8.9 and einops 0.8.0. The original all-block features and model checkpoints must also be present on Newton. Use the existing hal-det environment.
+The repository sits beside the pinned ACT-ViT checkout and the existing data folder. The 20 original LOTUS files belong in results/lotus_depth/{qt,qy,lt,ly}/split_*.npz. No source models are downloaded. The ACT-ViT dependencies are vit-pytorch 1.8.9 and einops 0.8.0. Both clusters must see the same checkout, all-block features and model cache. Use the existing hal-det environment.
 
 Local checks and submission previews make no Slurm calls.
 
@@ -31,6 +31,7 @@ python -m unittest test_actvit_matched test_lotus_depth
 python 112_actvit_protocol.py preflight --data ../data-local
 bash submit_actvit_matched.sh profile
 bash submit_actvit_matched.sh study
+bash submit_actvit_matched.sh controls
 ```
 
 The optional hardware check is a separate submission on Newton from a plain login shell after updating the checkout. It validates split identities, then trains on synthetic tensors only for a few steps per distinct shape. It never starts extraction or a search. Its 20-minute limit is a cap, not a predicted runtime.
@@ -41,8 +42,13 @@ bash submit_actvit_matched.sh profile --submit
 
 Newton job 1326954 on commit c2551e5 measured all 12 shapes with a peak tensor allocation of 24.11 GB. Its 21.6 GPU-hour estimate covers the original study training, validation and one selected configuration's test inference. Extra test scoring, checkpointing, extraction, CPU controls, queueing and filesystem delays are excluded. For this revision the launcher checks the exact prior profile hash, ancestry, grid and GPU step code before reusing it.
 
-Run `python 115_actvit_lotus.py --verify` in a Newton compute allocation to check the training environment, frozen sequences, reference split identities, local model configurations and source file stamps. From the updated checkout in a plain Newton login shell, `bash submit_actvit_matched.sh study --submit` queues the study. The four extraction jobs write replay.json and publish checksummed ACT inputs and matched summaries. After all four succeed, 20 H100 searches (1,440 fits) and four CPU control jobs run independently. A CPU report runs after all 24 have succeeded. No laptop connection is needed after submission.
+Run `python 115_actvit_lotus.py --verify` in a Stokes compute allocation to check the training environment, frozen sequences, reference split identities, local model configurations and source file stamps. Run `git pull --ff-only` on the shared study branch before submitting. Use plain login shells for the two submissions.
 
-The 19.3 GB compact activation estimate excludes about 29 GB of matched summaries and the search checkpoints. The registry in results/actvit_matched/jobs/study.tsv guards against duplicate submissions. Each completed grid setting saves validation history and the incumbent states for both criteria. If a job stops, inspect the logs, registry and dependencies before replaying missing work on the same commit.
+1. On Newton, `bash submit_actvit_matched.sh study --submit` queues four H100 extractions. They write replay.json and publish checksummed ACT inputs and matched summaries. All four must succeed before the 20 H100 searches (1,440 fits) can start.
+2. On Stokes, `bash submit_actvit_matched.sh controls --submit` verifies the 24 recorded Newton job IDs and commit. Two single-core jobs wait for atomic exit records in the shared jobs directory, first for extraction and then for training. The waits each have a six-day limit. A nonzero exit blocks dependents. A job killed before recording its status can leave the corresponding wait running until timeout. Four CPU control jobs start after the extraction checks. The CPU report requires successful completion of all controls and the training check.
+
+No laptop connection is needed after both submissions.
+
+The 19.3 GB compact activation estimate excludes about 29 GB of matched summaries and the search checkpoints. The study.tsv and controls.tsv registries in results/actvit_matched/jobs guard against duplicate submissions. Each completed grid setting saves validation history and the incumbent states for both criteria. If a job stops, inspect the logs, registry and dependencies before replaying missing work on the same commit.
 
 The final comparison.md and comparison.json under results/actvit_matched appear only after the complete sweep. Selected configuration, test scores, labels, split identities, code hashes and trial validation scores are stored under each setting. Do not combine the previous fixed configurations with the new tuned results.
