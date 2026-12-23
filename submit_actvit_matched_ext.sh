@@ -86,7 +86,7 @@ case "$stage" in
         for cell in qn ln fn; do
             ev=hal-det
             if [[ $cell == fn ]]; then ev=hal-det-h1; fi
-            queue slurm/actvit_matched_ext.slurm "$ev" "av-ex-$cell" 1 120G 06:00:00 "" 112_actvit_protocol.py extract --cell "$cell"
+            queue slurm/actvit_matched_ext.slurm "$ev" "av-ex-$cell" 1 90G 06:00:00 "" 112_actvit_protocol.py extract --cell "$cell"
             ex+=("$job")
         done
         ready=$(IFS=:; echo "${ex[*]}")
@@ -94,7 +94,7 @@ case "$stage" in
             clk=12:00:00
             if [[ $cell == qn ]]; then clk=06:00:00; fi
             for seed in 42 0 1 2 3; do
-                queue slurm/actvit_matched_ext.slurm hal-det "av-$cell-$seed" 1 96G "$clk" "$ready" 113_actvit_search.py fit --cell "$cell" --seed "$seed"
+                queue slurm/actvit_matched_ext.slurm hal-det "av-$cell-$seed" 1 90G "$clk" "$ready" 113_actvit_search.py fit --cell "$cell" --seed "$seed"
             done
         done
         ;;
