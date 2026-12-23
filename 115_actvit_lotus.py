@@ -39,20 +39,18 @@ def fit_split(raw, man, seed):
 
 
 def original_inputs(cell, seed):
-    with np.load(depth.part(cell, seed), allow_pickle=False) as z:
+    with np.load(depth.part(cell, seed, p.ref_root(cell)), allow_pickle=False) as z:
         return json.loads(str(z["meta"]))["inputs"]
 
 
-def verify():
+def verify(cells=p.CELLS):
     """Compute-node input audit. Read checkpoint metadata without loading generator weights."""
     from transformers import AutoConfig
     p.preflight()
-    _, constants, _ = p.upstream()
-    for cell in p.CELLS:
+    for cell in cells:
         folder, _ = inp.names(cell)
         config = AutoConfig.from_pretrained(inp.sc.IDS[folder], local_files_only=True)
-        width = list(constants.FEATURE_DIMS.values())[p.adapter(cell)]
-        require(config.hidden_size == width, "model and adapter disagree")
+        require(config.hidden_size == p.model_width(cell), "model and width disagree")
         sources = inp.stamps(inp.files(cell))
         require(all(original_inputs(cell, seed) == sources for seed in depth.SEEDS),
                 "original full-span sources changed")
@@ -88,7 +86,7 @@ def run(cell):
     for seed in depth.SEEDS:
         train, valid, test = p.split(man, seed)
         meta = dict(seed=seed, features=info, inputs=sources, code=p.signature(),
-                    reference=inp.sc.SHA(depth.part(cell, seed)))
+                    reference=inp.sc.SHA(depth.part(cell, seed, p.ref_root(cell))))
         inp.sc.save_new(folder / str(seed) / "controls.npz", meta=json.dumps(meta), row=test,
                         train=train, valid=valid, **scores[seed],
                         **{k: man[k][test] for k in ("prompt_id", "label", "key", "beam")})

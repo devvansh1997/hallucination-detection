@@ -20,7 +20,10 @@ inp, require = depth.inp, depth.require
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = (ROOT.parent / "ACT-ViT").resolve()
 OUT = ROOT / "results/actvit_matched"
-CELLS = ("qt", "qy", "lt", "ly")
+CELLS = ("qt", "qy", "lt", "ly", "ft", "fy", "qn", "ln", "fn")
+REF_ORIG = (ROOT.parent / "hallucination-detection" / "results" / "lotus_depth").resolve()
+REF_NQ = (ROOT.parent / "hallucination-detection-nq" / "results" / "lotus_depth").resolve()
+MODEL_WIDTHS = {"q": 3584, "l": 4096, "f": 3072}
 SEEDS = (0, 1, 2)
 REVISION = "296e84edc5b6fcc3e82961b1bd27a0cf415dfb6c"
 SWEEP = "sweeps/1_15/ACT_ViT/Training_sweep_Qwen_TriviaQA.yaml"
@@ -95,9 +98,21 @@ def split(man, seed):
     return parts
 
 
-def checked_reference(cell, seed, man, root=inp.OUT):
+def ref_root(cell):
+    require(cell in CELLS, "unsupported model or task")
+    if cell[1] == "n":
+        return REF_NQ
+    return inp.OUT if (inp.OUT / cell).is_dir() else REF_ORIG
+
+
+def model_width(cell):
+    require(cell in CELLS, "unsupported model or task")
+    return MODEL_WIDTHS[cell[0]]
+
+
+def checked_reference(cell, seed, man, root=None):
     """Validate split identity before allowing either detector into the report."""
-    path = depth.part(cell, seed, root)
+    path = depth.part(cell, seed, ref_root(cell) if root is None else root)
     _, _, test = split(man, seed)
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["meta"]))
@@ -142,7 +157,8 @@ def preflight(data=inp.sc.DATA):
         offsets = project(m)
         require(np.all(np.diff(offsets) == m["n_tokens"]-1) and min(np.diff(offsets)) > 0,
                 "unmatched or empty answer span")
-        size = int(offsets[-1]) * L * 2 * list(constants.FEATURE_DIMS.values())[adapter(cell)]
+        size = int(offsets[-1]) * L * 2 * model_width(cell)
+        zero_span = int(np.sum(np.diff(offsets) == 0))
         total += size
         folds = []
         for seed in depth.SEEDS:
@@ -152,7 +168,8 @@ def preflight(data=inp.sc.DATA):
                                    m["prompt_id"][b][m["label"][b] == 1]).size > 0,
                     "validation needs mixed questions")
             folds.append([len(x) for x in (a, b, t)])
-        print(cell, inp.names(cell), "fit/val/test", folds, "replay checks", audit_rows(m),
+        print(cell, inp.names(cell), "width", model_width(cell), "zero_span", zero_span,
+              "fit/val/test", folds, "replay checks", audit_rows(m),
               "compact GB", round(size / 1e9, 2))
     print("Activation payload %.2f GB. %d fits. No training." %
           (total / 1e9, len(CELLS)*len(depth.SEEDS)*len(grid())*len(SEEDS)))
@@ -160,8 +177,9 @@ def preflight(data=inp.sc.DATA):
 
 def adapter(cell):
     require(cell in CELLS, "unsupported model or task")
-    # LLaMA-3.1 Base is a different checkpoint. Only the 4096-wide adapter slot is shared.
-    return {"q": 2, "l": 1}[cell[0]]
+    # LLaMA-3.1 Base and Falcon-H1 Base are different checkpoints trained from scratch.
+    # Both use the 4096-wide adapter slot; Falcon (3072) is zero-padded to 4096 in Batches.
+    return {"q": 2, "l": 1, "f": 1}[cell[0]]
 
 
 def replay_states(states, j, start, end):
@@ -171,7 +189,9 @@ def replay_states(states, j, start, end):
 
 def pool_output(states, preprocess):
     """Apply the released preprocessing including zero padding of the layer axis."""
-    layers, tokens, _ = states.shape
+    layers, tokens, dim = states.shape
+    if tokens == 0:
+        return torch.zeros((0, L, dim), dtype=torch.float16)
     x = preprocess.pad_activations_tensor(states, (layers // L + 1) * L, N, 0)
     y = preprocess.patch_down_sample(x, L_new=L, N_new=N, method="max_pool")
     # Empty outputs yield the all-zero input. Store only real columns losslessly.
@@ -201,9 +221,20 @@ def check_incremental(model, ids, start, replay):
     return stats
 
 
-def matched_summaries(states):
+def matched_summaries(states, n_layers=None):
     """Use the same unpadded state slice as ACT, before its layer pooling."""
-    require(0 < states.shape[1] <= N, "unmatched or empty answer span")
+    layers, tokens, dim = states.shape
+    if n_layers is not None:
+        require(layers == n_layers, "inconsistent layer count")
+    if tokens == 0:
+        return {
+            "core": np.zeros((layers, dim), dtype=np.float16),
+            "q95": np.zeros((layers, dim), dtype=np.float16),
+            "q05": np.zeros((layers, dim), dtype=np.float16),
+            "v95": np.zeros((layers - 1, dim), dtype=np.float16),
+            "v05": np.zeros((layers - 1, dim), dtype=np.float16),
+        }
+    require(0 < tokens <= N, "unmatched or empty answer span")
     values = inp.pool.pool_answer(states.float().cpu().numpy(), inp.pool.STREAMS)
     return {k: v.astype(np.float16) for k, v in values.items()}
 
@@ -226,15 +257,16 @@ def extract(cell):
     model_id = inp.sc.IDS[folder]
     seq = torch.load(inp.sc.DATA / folder / (ds + "_sequences_v1.pt"),
                      weights_only=False, map_location="cpu")
-    width = list(constants.FEATURE_DIMS.values())[adapter(cell)]
+    width = model_width(cell)
     offsets = project(man)
+    zero_span = int(np.sum(np.diff(offsets) == 0))
     path = OUT / cell / "states.npy"
     match_path = path.with_name("matched.npz")
     require(not path.exists() and not match_path.exists(), "activation file already exists")
     for seed in depth.SEEDS:
         checked_reference(cell, seed, man)
     sample = audit_rows(man)
-    print("fit-only replay checks", sample, flush=True)
+    print("fit-only replay checks", sample, "zero_span", zero_span, flush=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     model = AutoModel.from_pretrained(model_id, dtype=torch.bfloat16, local_files_only=True).eval().to("cuda")
     require(model.config.hidden_size == width, "wrong model width")
@@ -258,14 +290,15 @@ def extract(cell):
                 if r == sample.get(q):
                     stats = check_incremental(model, batch[j], start, s)
                     checks.append(dict(row=int(r), question=int(q), **stats))
-                for k, v in matched_summaries(s).items():
+                for k, v in matched_summaries(s, n_layers=len(states)).items():
                     if k not in raw:
                         raw[k] = np.empty((len(man["label"]), *v.shape), dtype=np.float16)
                     require(np.isfinite(v).all(), "nonfinite matched stream " + k)
                     raw[k][r] = v
                 a = pool_output(s, preprocess).cpu().numpy()
                 require(len(a) == offsets[r+1]-offsets[r] and np.isfinite(a).all(), "invalid activation")
-                packed[offsets[r]:offsets[r+1]] = a
+                if len(a):
+                    packed[offsets[r]:offsets[r+1]] = a
             del states
             if qi + 1 == len(sample):
                 require(len(checks) == len(sample), "incomplete incremental checks")
@@ -278,8 +311,8 @@ def extract(cell):
         np.savez(summaries, label=man["label"], prompt_id=man["prompt_id"],
                  beam_row=np.arange(len(man["label"])), layer_index=np.arange(raw["core"].shape[1]),
                  **raw)
-        info = dict(cell=cell, model=model_id, seq=man["sha"], file=inp.sc.SHA(target),
-                    matched=inp.sc.SHA(summaries), checks=checks,
+        info = dict(cell=cell, model=model_id, width=width, zero_span=zero_span, seq=man["sha"],
+                    file=inp.sc.SHA(target), matched=inp.sc.SHA(summaries), checks=checks,
                     code=signature(), revision=REVISION, torch=str(torch.__version__))
         check_features(info, cell, man)
         os.link(summaries, match_path)
@@ -294,7 +327,7 @@ def read_states(cell, man):
     require(info["file"] == inp.sc.SHA(path), "activation checksum mismatch")
     offsets = project(man)
     values = np.load(path, mmap_mode="c", allow_pickle=False)
-    width = list(upstream()[1].FEATURE_DIMS.values())[adapter(cell)]
+    width = model_width(cell)
     require(values.dtype == np.float16 and values.shape == (offsets[-1], L, width),
             "wrong activation shape")
     return torch.from_numpy(values), offsets, info

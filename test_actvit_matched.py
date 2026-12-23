@@ -118,6 +118,25 @@ class MatchedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.selected_scores(h[:-1], [{}, {}, {}], None, None)
         h[6]["runs"].pop()
+
+    def test_falcon_zero_span_and_padding(self):
+        ref = self.preprocess
+        # Falcon has 44 blocks (+1 embedding = 45) and width 3072 -> padded to 4096 inside Batches.
+        raw = [torch.zeros(45, 0, 16), torch.randn(45, 3, 16)]
+        packed = torch.cat([p.pool_output(x, ref) for x in raw])
+        offsets = p.project({"n_tokens": np.array([1, 4])})
+        items = s.Batches(packed, offsets, "ft", "cpu")
+        self.assertEqual(p.adapter("ft"), 1)
+        self.assertEqual(p.model_width("ft"), 3072)
+        x, ids = items.get([0, 1])
+        self.assertTrue(torch.all(ids == 1))
+        self.assertFalse(x[0].count_nonzero())
+        self.assertTrue(x[1, :, :3, :16].count_nonzero())
+        self.assertFalse(x[1, :, :, 16:].count_nonzero())
+        zero_s = p.matched_summaries(raw[0], n_layers=45)
+        self.assertEqual(zero_s["core"].shape, (45, 16))
+        self.assertEqual(zero_s["v95"].shape, (44, 16))
+        self.assertFalse(np.any(zero_s["core"]))
         with self.assertRaises(ValueError):
             s.winners(h)
 

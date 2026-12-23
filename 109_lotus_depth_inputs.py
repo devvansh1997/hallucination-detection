@@ -19,8 +19,11 @@ LOCK = sc.ROOT / "docs/wave3/reader_grid_inputs.sha256"
 FROZEN = {f: h for h, f in (line.split() for line in LOCK.read_text().splitlines())}
 MODELS = {m["folder"][0]: m["folder"] for m in sc.CONFIG["models"]
           if m["folder"] + "/truthfulqa_sequences_v1.pt" in FROZEN}
-DATASETS = {"t": "truthfulqa", "y": "tydiqa_gp"}
-CELLS = [m + d for m in ("q", "l", "f") for d in DATASETS]
+DATASETS = {"t": "truthfulqa", "y": "tydiqa_gp", "n": "nq_open"}
+SIZES = {"t": 817, "y": 440, "n": 3610}
+ORIGINAL = [m + d for m in ("q", "l", "f") for d in ("t", "y")]
+NQ = [m + "n" for m in ("q", "l", "f")]
+CELLS = ORIGINAL + NQ
 require(set(MODELS) == set("qlf") and set(DATASETS.values()) <=
         {d["name"] for d in sc.CONFIG["datasets"]}, "check model and dataset config")
 
@@ -39,7 +42,7 @@ def source(cell, data=sc.DATA):
     man = sc.s97.build_manifest(seq)
     p, y = man["prompt_id"], man["label"]
     q, counts = np.unique(p, return_counts=True)
-    require(np.array_equal(q, np.arange({"t": 817, "y": 440}[cell[1]]))
+    require(np.array_equal(q, np.arange(SIZES[cell[1]]))
             and np.all(counts == sc.BEAMS) and np.all(man["n_tokens"] > 0)
             and np.isin(y, [0, 1]).all(), "row coverage or labels: " + rel)
     known = np.bincount(p, weights=(y == 0)) > 0
@@ -108,7 +111,8 @@ def extract(cell):
     require(not main_path(BASE, cell).exists() and not dst.exists(), "features already exist")
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
-        pool.run(ds, m, str(sc.DATA), tmp, "cuda", "bfloat16", 24, None, 25, pool.STREAMS)
+        limit_gib = 52 if cell in NQ else 24
+        pool.run(ds, m, str(sc.DATA), tmp, "cuda", "bfloat16", limit_gib, None, 25, pool.STREAMS)
         p = main_path(Path(tmp), cell)
         meta = json.loads(p.with_suffix(".json").read_text())
         require(meta["n_beams"] == len(man["label"]) and meta["n_empty_completions"] == 0

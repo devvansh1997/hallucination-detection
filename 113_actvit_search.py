@@ -198,7 +198,7 @@ def fit(cell, seed):
     batches = Batches(values, offsets, cell, "cuda")
     stamp = dict(features=info, seed=seed, torch=str(torch.__version__),
                  transformers=version("transformers"), sklearn=version("scikit-learn"),
-                 code=p.signature(), reference=p.inp.sc.SHA(p.depth.part(cell, seed)))
+                 code=p.signature(), reference=p.inp.sc.SHA(p.depth.part(cell, seed, p.ref_root(cell))))
     folder = p.OUT / cell / str(seed)
     folder.mkdir(exist_ok=True)
     target = folder / "scores.npz"

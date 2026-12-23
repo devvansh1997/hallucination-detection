@@ -1,4 +1,5 @@
 """Paired within-prompt comparison after the complete ACT-ViT(s) sweep."""
+import argparse
 import importlib
 import json
 
@@ -33,7 +34,8 @@ def load_fit(cell, seed, man):
         stamp = meta["stamp"]
         p.check_features(stamp["features"], cell, man)
         require(stamp["code"] == p.signature() == stamp["features"]["code"]
-                and stamp["seed"] == seed and stamp["reference"] == p.inp.sc.SHA(p.depth.part(cell, seed)),
+                and stamp["seed"] == seed
+                and stamp["reference"] == p.inp.sc.SHA(p.depth.part(cell, seed, p.ref_root(cell))),
                 "fit provenance mismatch")
         require(len(meta["history"]) == 24 and meta["best"] == search.winners(meta["history"])
                 and tuple(meta["training_seeds"]) == p.SEEDS, "wrong selected trials")
@@ -84,11 +86,11 @@ def summary(raw):
     return out
 
 
-def report():
+def report(cells=p.CELLS, tag="all"):
     # A question keeps the same weight across methods, generators, test splits
     # and initialization seeds. Train once per split, never bootstrap fit seeds.
     tables, rows, weights, settings = {}, [], {}, {}
-    for cell in p.CELLS:
+    for cell in cells:
         man = p.inp.source(cell)
         n = len(man["known"])
         if cell[1] not in weights:
@@ -114,11 +116,13 @@ def report():
     result = dict(primary="overall.within.window_minus_act_pooled",
                   matched="overall.within.matched_window_minus_act_within",
                   tables=tables, selected=settings, bootstrap=BOOT, units="percent or percentage points")
-    p.save_json(p.OUT / "comparison.json", result)
-    lines = ["# LOTUS and ACT-ViT on shared answers", "",
+    out_json = p.OUT / ("comparison.json" if tag == "all" else "comparison_%s.json" % tag)
+    out_md = out_json.with_suffix(".md")
+    p.save_json(out_json, result)
+    lines = ["# LOTUS and ACT-ViT on shared answers (%s)" % tag, "",
              "Both ACT-ViT(s) columns use the same released grid. The column names identify the "
              "validation criterion. Each score averages three initialization metrics within each of "
-             "five question splits. The four settings have equal weight in the mean.", "",
+             "five question splits. All %d settings have equal weight in the mean." % len(cells), "",
              "Original LOTUS uses the entire outer training set. Fit only uses ACT's fitting questions. "
              "Matched also uses the identical answer token span, excluding the final token. "
              "Nine and all refer to block coverage.", "",
@@ -129,8 +133,8 @@ def report():
     for metric, title in (("within", "Within-prompt AUROC"),
                           ("mixed_top1", "Accuracy of the first choice on mixed questions")):
         lines += ["", "## " + title]
-        for cell in ["overall", *p.CELLS]:
-            label = "Four-setting mean" if cell == "overall" else " / ".join(p.inp.names(cell))
+        for cell in ["overall", *cells]:
+            label = "%d-setting mean" % len(cells) if cell == "overall" else " / ".join(p.inp.names(cell))
             items = tables[cell][metric]
             lines += ["", "### " + label, "",
                       "ACT-ViT selected by pooled validation scored %.2f. "
@@ -144,9 +148,13 @@ def report():
                     item = items[key + "_minus_act_" + rule]
                     fields.append("%.2f [%.2f, %.2f]" % (item["points"], *item["ci95"]))
                 lines.append("| " + " | ".join(fields) + " |")
-    (p.OUT / "comparison.md").write_text("\n".join(lines) + "\n")
+    out_md.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
 
 if __name__ == "__main__":
-    report()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cells", nargs="+", default=list(p.CELLS), choices=p.CELLS)
+    parser.add_argument("--tag", default="all")
+    args = parser.parse_args()
+    report(args.cells, args.tag)
