@@ -99,7 +99,7 @@ if [[ $stage == controls ]]; then
 fi
 extractions=()
 for cell in qy ly qt lt; do
-    queue "av-ex-$cell" 1 96G 04:00:00 "" 112_actvit_protocol.py extract --cell "$cell"
+    queue "av-ex-$cell" 1 80G 04:00:00 "" 112_actvit_protocol.py extract --cell "$cell"
     extractions+=("$job")
 done
 # Require the incremental checks and complete feature sets from both generators on both tasks.
