@@ -49,7 +49,7 @@ def verify(cells=p.CELLS):
     p.preflight()
     for cell in cells:
         folder, _ = inp.names(cell)
-        config = AutoConfig.from_pretrained(inp.sc.IDS[folder], local_files_only=True)
+        config = AutoConfig.from_pretrained(p.model_id(cell), local_files_only=True)
         require(config.hidden_size == p.model_width(cell), "model and width disagree")
         sources = inp.stamps(inp.files(cell))
         require(all(original_inputs(cell, seed) == sources for seed in depth.SEEDS),

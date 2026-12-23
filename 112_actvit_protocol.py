@@ -110,6 +110,11 @@ def model_width(cell):
     return MODEL_WIDTHS[cell[0]]
 
 
+def model_id(cell):
+    folder, _ = inp.names(cell)
+    return next(m["id"] for m in inp.sc.CONFIG["models"] if m["folder"] == folder)
+
+
 def checked_reference(cell, seed, man, root=None):
     """Validate split identity before allowing either detector into the report."""
     path = depth.part(cell, seed, ref_root(cell) if root is None else root)
@@ -254,7 +259,7 @@ def extract(cell):
     _, constants, preprocess = upstream()
     man = inp.source(cell)
     folder, ds = inp.names(cell)
-    model_id = inp.sc.IDS[folder]
+    mid = model_id(cell)
     seq = torch.load(inp.sc.DATA / folder / (ds + "_sequences_v1.pt"),
                      weights_only=False, map_location="cpu")
     width = model_width(cell)
@@ -268,7 +273,7 @@ def extract(cell):
     sample = audit_rows(man)
     print("fit-only replay checks", sample, "zero_span", zero_span, flush=True)
     path.parent.mkdir(parents=True, exist_ok=True)
-    model = AutoModel.from_pretrained(model_id, dtype=torch.bfloat16, local_files_only=True).eval().to("cuda")
+    model = AutoModel.from_pretrained(mid, dtype=torch.bfloat16, local_files_only=True).eval().to("cuda")
     require(model.config.hidden_size == width, "wrong model width")
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp, torch.inference_mode():
         target = Path(tmp) / path.name
@@ -311,7 +316,7 @@ def extract(cell):
         np.savez(summaries, label=man["label"], prompt_id=man["prompt_id"],
                  beam_row=np.arange(len(man["label"])), layer_index=np.arange(raw["core"].shape[1]),
                  **raw)
-        info = dict(cell=cell, model=model_id, width=width, zero_span=zero_span, seq=man["sha"],
+        info = dict(cell=cell, model=mid, width=width, zero_span=zero_span, seq=man["sha"],
                     file=inp.sc.SHA(target), matched=inp.sc.SHA(summaries), checks=checks,
                     code=signature(), revision=REVISION, torch=str(torch.__version__))
         check_features(info, cell, man)
