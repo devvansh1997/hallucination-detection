@@ -118,6 +118,8 @@ class MatchedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.selected_scores(h[:-1], [{}, {}, {}], None, None)
         h[6]["runs"].pop()
+        with self.assertRaises(ValueError):
+            s.winners(h)
 
     def test_falcon_zero_span_and_padding(self):
         ref = self.preprocess
@@ -137,8 +139,6 @@ class MatchedTests(unittest.TestCase):
         self.assertEqual(zero_s["core"].shape, (45, 16))
         self.assertEqual(zero_s["v95"].shape, (44, 16))
         self.assertFalse(np.any(zero_s["core"]))
-        with self.assertRaises(ValueError):
-            s.winners(h)
 
     def test_validation_direction_and_ties(self):
         y = np.array([0, 0, 1, 0, 1, 1, 1, 1])
