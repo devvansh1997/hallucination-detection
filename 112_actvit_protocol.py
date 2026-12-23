@@ -67,6 +67,7 @@ def upstream():
 
 def signature():
     names = [Path(__file__), ROOT / "113_actvit_search.py", ROOT / "config.yaml",
+             ROOT / "115_actvit_lotus.py", Path(inp.pool.__file__), Path(depth.s43.__file__),
              Path(inp.__file__), Path(depth.__file__), Path(depth.s26.__file__), inp.LOCK]
     return {str(p.name): inp.sc.SHA(p) for p in names}
 
@@ -120,6 +121,18 @@ def project(man):
     return np.r_[0, lengths.cumsum()]
 
 
+def audit_rows(man):
+    """First three distinct questions with >=3 replay columns, fit-only in all five splits."""
+    common = set.intersection(*(set(split(man, s)[0]) for s in depth.SEEDS))
+    rows = {}
+    for r in sorted(common):
+        if man["n_tokens"][r] >= 4:
+            rows.setdefault(int(man["prompt_id"][r]), int(r))
+        if len(rows) == 3:
+            return rows
+    raise ValueError("insufficient shared training questions for replay check")
+
+
 def preflight(data=inp.sc.DATA):
     arch, constants, _ = upstream()
     require(constants.N_MAX == N and max(constants.FEATURE_DIMS.values()) == WIDTH, "shape mismatch")
@@ -127,15 +140,20 @@ def preflight(data=inp.sc.DATA):
     for cell in CELLS:
         m = inp.source(cell, data=data)
         offsets = project(m)
+        require(np.all(np.diff(offsets) == m["n_tokens"]-1) and min(np.diff(offsets)) > 0,
+                "unmatched or empty answer span")
         size = int(offsets[-1]) * L * 2 * list(constants.FEATURE_DIMS.values())[adapter(cell)]
         total += size
         folds = []
         for seed in depth.SEEDS:
             checked_reference(cell, seed, m)
             a, b, t = split(m, seed)
+            require(np.intersect1d(m["prompt_id"][b][m["label"][b] == 0],
+                                   m["prompt_id"][b][m["label"][b] == 1]).size > 0,
+                    "validation needs mixed questions")
             folds.append([len(x) for x in (a, b, t)])
-        print(cell, inp.names(cell), "fit/val/test", folds, "zero-column answers",
-              int((np.diff(offsets) == 0).sum()), "compact GB", round(size / 1e9, 2))
+        print(cell, inp.names(cell), "fit/val/test", folds, "replay checks", audit_rows(m),
+              "compact GB", round(size / 1e9, 2))
     print("Activation payload %.2f GB. %d fits. No training." %
           (total / 1e9, len(CELLS)*len(depth.SEEDS)*len(grid())*len(SEEDS)))
 
@@ -160,6 +178,46 @@ def pool_output(states, preprocess):
     return y[:, :min(tokens, N)].permute(1, 0, 2).to(torch.float16)
 
 
+def check_incremental(model, ids, start, replay):
+    """Feed the pinned continuation through a KV cache, with no sampling or text lookup."""
+    from utils.generation_utils import extract_hidden_states
+    ids = ids.to(replay.device)
+    outputs, cache = [], None
+    for chunk in [ids[:start], *ids[start:-1].split(1)]:
+        step = model(input_ids=chunk[None, :], past_key_values=cache,
+                     use_cache=True, output_hidden_states=True)
+        cache = step.past_key_values
+        outputs.append(step.hidden_states)
+    expected = extract_hidden_states({"hidden_states": outputs})[1].float()
+    actual = replay.float().cpu()
+    require(actual.shape == expected.shape and torch.equal(actual[0], expected[0]),
+            "incremental token alignment failed")
+    cos = torch.nn.functional.cosine_similarity(actual[1:], expected[1:], dim=-1)
+    stats = dict(columns=int(actual.shape[1]), mean_cos=float(cos.mean()),
+                 min_layer_mean=float(cos.mean(1).min()), max_abs=float((actual-expected).abs().max()))
+    print("incremental check", stats, flush=True)
+    require(torch.isfinite(cos).all().item() and stats["mean_cos"] >= .95,
+            "incremental activations disagree")
+    return stats
+
+
+def matched_summaries(states):
+    """Use the same unpadded state slice as ACT, before its layer pooling."""
+    require(0 < states.shape[1] <= N, "unmatched or empty answer span")
+    values = inp.pool.pool_answer(states.float().cpu().numpy(), inp.pool.STREAMS)
+    return {k: v.astype(np.float16) for k, v in values.items()}
+
+
+def check_features(info, cell, man):
+    require(info["seq"] == man["sha"] and info["cell"] == cell and
+            info["revision"] == REVISION and info["code"] == signature(),
+            "activation provenance failed")
+    checks = info["checks"]
+    require([c["row"] for c in checks] == list(audit_rows(man).values())
+            and all(c["mean_cos"] >= .95 and c["columns"] == man["n_tokens"][c["row"]]-1
+                    for c in checks), "missing real replay checks")
+
+
 def extract(cell):
     from transformers import AutoModel
     _, constants, preprocess = upstream()
@@ -171,7 +229,12 @@ def extract(cell):
     width = list(constants.FEATURE_DIMS.values())[adapter(cell)]
     offsets = project(man)
     path = OUT / cell / "states.npy"
-    require(not path.exists(), "activation file already exists")
+    match_path = path.with_name("matched.npz")
+    require(not path.exists() and not match_path.exists(), "activation file already exists")
+    for seed in depth.SEEDS:
+        checked_reference(cell, seed, man)
+    sample = audit_rows(man)
+    print("fit-only replay checks", sample, flush=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     model = AutoModel.from_pretrained(model_id, dtype=torch.bfloat16, local_files_only=True).eval().to("cuda")
     require(model.config.hidden_size == width, "wrong model width")
@@ -180,24 +243,46 @@ def extract(cell):
         packed = np.lib.format.open_memmap(target, mode="w+", dtype=np.float16,
                                            shape=(int(offsets[-1]), L, width))
         groups = np.argsort(man["prompt_id"], kind="stable").reshape(-1, inp.sc.BEAMS)
-        for qi, rows in enumerate(groups):
+        order = list(sample) + [q for q in range(len(groups)) if q not in sample]
+        checks, raw = [], {}
+        for qi, q in enumerate(order):
+            rows = groups[q]
             batch = [torch.as_tensor(seq["input_ids"][i], dtype=torch.long) for i in rows]
             ids = torch.nn.utils.rnn.pad_sequence(batch, batch_first=True)
             mask = torch.arange(ids.shape[1])[None, :] < torch.tensor(list(map(len, batch)))[:, None]
             states = model(input_ids=ids.cuda(), attention_mask=mask.long().cuda(),
                            output_hidden_states=True, use_cache=False).hidden_states
             for j, r in enumerate(rows):
-                s = replay_states(states, j, int(seq["prompt_len"][r]), len(batch[j]))
+                start = int(seq["prompt_len"][r])
+                s = replay_states(states, j, start, len(batch[j]))
+                if r == sample.get(q):
+                    stats = check_incremental(model, batch[j], start, s)
+                    checks.append(dict(row=int(r), question=int(q), **stats))
+                for k, v in matched_summaries(s).items():
+                    if k not in raw:
+                        raw[k] = np.empty((len(man["label"]), *v.shape), dtype=np.float16)
+                    require(np.isfinite(v).all(), "nonfinite matched stream " + k)
+                    raw[k][r] = v
                 a = pool_output(s, preprocess).cpu().numpy()
                 require(len(a) == offsets[r+1]-offsets[r] and np.isfinite(a).all(), "invalid activation")
                 packed[offsets[r]:offsets[r+1]] = a
             del states
+            if qi + 1 == len(sample):
+                require(len(checks) == len(sample), "incomplete incremental checks")
+                save_json(path.with_name("replay.json"), checks)
             if qi % 50 == 0:
                 print(cell, qi, "/", len(groups))
         packed.flush()
         del packed
+        summaries = Path(tmp) / match_path.name
+        np.savez(summaries, label=man["label"], prompt_id=man["prompt_id"],
+                 beam_row=np.arange(len(man["label"])), layer_index=np.arange(raw["core"].shape[1]),
+                 **raw)
         info = dict(cell=cell, model=model_id, seq=man["sha"], file=inp.sc.SHA(target),
+                    matched=inp.sc.SHA(summaries), checks=checks,
                     code=signature(), revision=REVISION, torch=str(torch.__version__))
+        check_features(info, cell, man)
+        os.link(summaries, match_path)
         save_json(path.with_suffix(".json"), info)
         os.link(target, path)
 
@@ -205,9 +290,8 @@ def extract(cell):
 def read_states(cell, man):
     path = OUT / cell / "states.npy"
     info = json.loads(path.with_suffix(".json").read_text())
-    require(info["seq"] == man["sha"] and info["cell"] == cell and
-            info["revision"] == REVISION and info["code"] == signature()
-            and info["file"] == inp.sc.SHA(path), "activation provenance failed")
+    check_features(info, cell, man)
+    require(info["file"] == inp.sc.SHA(path), "activation checksum mismatch")
     offsets = project(man)
     values = np.load(path, mmap_mode="c", allow_pickle=False)
     width = list(upstream()[1].FEATURE_DIMS.values())[adapter(cell)]

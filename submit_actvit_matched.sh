@@ -14,7 +14,7 @@ reg=$out/jobs/$stage.tsv
 if [[ $mode == --submit ]]; then
     [[ -z ${SLURM_JOB_ID:-} && ${CONDA_DEFAULT_ENV:-base} == base ]] || die "use a plain login shell"
     [[ $(scontrol show config | awk '$1=="ClusterName"{print $3}') == newton ]] || die "run on Newton"
-    git ls-files --error-unmatch 112_actvit_protocol.py 113_actvit_search.py 114_actvit_report.py \
+    git ls-files --error-unmatch 112_actvit_protocol.py 113_actvit_search.py 114_actvit_report.py 115_actvit_lotus.py \
         slurm/actvit_matched.slurm submit_actvit_matched.sh >/dev/null
     git diff --quiet HEAD -- '*.py' config.yaml slurm/'*.slurm' docs/wave3/reader_grid_inputs.sha256 \
         submit_actvit_matched.sh || die "uncommitted job code"
@@ -24,7 +24,23 @@ if [[ $mode == --submit ]]; then
     [[ ! -s $reg ]] || die "job IDs already recorded at $reg. Check those before retrying."
     if [[ $stage == study ]]; then
         [[ -s "$out/profile.json" && -s "$out/jobs/profile.tsv" ]] || die "profile has not finished"
-        [[ $(cut -f3 "$out/jobs/profile.tsv") == "$AV_COMMIT" ]] || die "profile commit changed"
+        measured=$(cut -f3 "$out/jobs/profile.tsv")
+        if [[ $measured != "$AV_COMMIT" ]]; then
+            # Reuse only the reviewed Newton run with identical grid, shapes and training kernels.
+            [[ $measured == c2551e56cdb06edf5a4819a06b6dfcfdfb938512 ]] &&
+                git merge-base --is-ancestor "$measured" "$AV_COMMIT" || die "unknown profile revision"
+            digest=e14037b6baffcdf7a6e7f6c5c1d0f667e75230895eeef462332432de4196e8d4
+            printf '%s  %s\n' "$digest" "$out/profile.json" | sha256sum --check --status ||
+                die "profile checksum mismatch"
+            cmp <(git show "$measured:112_actvit_protocol.py" | sed '/^def signature/,$d') \
+                <(sed '/^def signature/,$d' 112_actvit_protocol.py) || die "measured recipe changed"
+            cmp <(git show "$measured:113_actvit_search.py" | sed '/^def train_seed/,$d') \
+                <(sed '/^CRITERIA = /,$d' 113_actvit_search.py) || die "measured GPU work changed"
+        fi
+        for cell in qt qy lt ly; do
+            [[ ! -e "$out/$cell/states.npy" && ! -e "$out/$cell/matched.npz" ]] ||
+                die "$cell already has extraction products"
+        done
     else
         [[ ! -e $out/profile.json ]] || die "profile already exists"
     fi
@@ -57,11 +73,18 @@ if [[ $stage == profile ]]; then
     exit 0
 fi
 final=()
-for cell in qt qy lt ly; do
-    queue "av-ex-$cell" 1 96G 02:00:00 "" 112_actvit_protocol.py extract --cell "$cell"
-    extract=$job
+extractions=()
+for cell in qy ly qt lt; do
+    queue "av-ex-$cell" 1 96G 04:00:00 "" 112_actvit_protocol.py extract --cell "$cell"
+    extractions+=("$job")
+done
+# Require the incremental checks and complete feature sets from both generators on both tasks.
+ready=$(IFS=:; echo "${extractions[*]}")
+for cell in qy ly qt lt; do
+    queue "av-lotus-$cell" 0 96G 12:00:00 "$ready" 115_actvit_lotus.py --cell "$cell"
+    final+=("$job")
     for seed in 42 0 1 2 3; do
-        queue "av-$cell-$seed" 1 64G 3-00:00:00 "$extract" 113_actvit_search.py fit --cell "$cell" --seed "$seed"
+        queue "av-$cell-$seed" 1 64G 08:00:00 "$ready" 113_actvit_search.py fit --cell "$cell" --seed "$seed"
         final+=("$job")
     done
 done

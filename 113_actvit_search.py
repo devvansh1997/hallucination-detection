@@ -77,42 +77,62 @@ def predict(model, batches, loader):
     return scores.numpy().astype(np.float64)
 
 
-def train_seed(config, seed, batches, labels, train, valid, epochs=p.EPOCHS, batch=p.BATCH):
-    # Same training objective, schedule and best-epoch criterion as foundation_main.py.
-    # Only fit and validation row IDs enter this function. No external logging.
+CRITERIA = ("pooled", "within")
+
+
+def validation_pairs(labels, prompts):
+    """Indices in the validation loader, with correctness as the positive class."""
+    require(np.isin(labels, (0, 1)).all(), "hidden test labels in validation")
+    correct, wrong = np.nonzero((prompts[:, None] == prompts[None, :])
+                                & (labels[:, None] < labels[None, :]))
+    require(len(correct) > 0, "validation has no mixed questions")
+    return correct, wrong
+
+
+def validation_scores(labels, prob, pairs):
+    diff = prob[pairs[0]] - prob[pairs[1]]
+    return {"pooled": float(roc_auc_score(1-labels, prob)),
+            "within": float(np.mean((diff > 0) + .5*(diff == 0)))}
+
+
+def train_seed(config, seed, batches, labels, train, valid, pairs, epochs=p.EPOCHS, batch=p.BATCH):
+    # One optimization trajectory. Both epoch choices use the same validation predictions.
     set_seed(seed)
     loader = DataLoader(np.arange(len(train)), batch_size=batch, shuffle=True)
     val_loader = DataLoader(valid, batch_size=batch, shuffle=False)
     model = make_model(config, batches.device)
     opt, sched = build_optimizer(model, config["weight_decay"], epochs*len(loader))
     correct = torch.as_tensor(1-labels[train], dtype=torch.float32, device=batches.device)
-    best, epoch, state = -1., 0, None
+    best, states = {}, {}
     for ep in range(1, epochs+1):
         model.train()
         for ids in loader:
             train_batch(model, batches.get(train[ids.numpy()]), correct[ids], opt, sched)
         prob = predict(model, batches, val_loader)
-        auc = float(roc_auc_score(1-labels[valid], prob))
-        require(np.isfinite(auc), "nonfinite validation AUC")
-        if auc > best:
-            best, epoch = auc, ep
-            state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    return dict(seed=seed, epoch=epoch, val_auc=best), state
+        snapshot = None
+        for name, auc in validation_scores(labels[valid], prob, pairs).items():
+            require(np.isfinite(auc), "nonfinite validation AUC")
+            if name not in best or auc > best[name]["val_auc"]:
+                best[name] = dict(epoch=ep, val_auc=auc)
+                if snapshot is None:
+                    snapshot = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                states[name] = snapshot
+    return dict(seed=seed, **best), states
 
 
-def validation_max(runs):
-    # Upstream utils/results_scraper.py finds the highest best_val_AUC run
-    # across the grid, then includes every seed with those hyperparameters.
-    require([r["seed"] for r in runs] == list(p.SEEDS) and
-            all(np.isfinite(r["val_auc"]) and 0 <= r["val_auc"] <= 1
-                and 1 <= r["epoch"] <= p.EPOCHS for r in runs), "incomplete validation results")
-    return max(r["val_auc"] for r in runs)
-
-
-def winner(history):
+def winners(history):
+    # Extend the authors' joint best-run rule to this single-dataset grid.
     require([h["config"] for h in history] == p.grid()[:len(history)] and
             0 < len(history) <= 24, "wrong grid or order")
-    return int(np.argmax([validation_max(h["runs"]) for h in history]))
+    maxima = {name: [] for name in CRITERIA}
+    for h in history:
+        runs = h["runs"]
+        require([r["seed"] for r in runs] == list(p.SEEDS), "incomplete validation seeds")
+        for name in CRITERIA:
+            require(all(name in r and 0 <= r[name]["val_auc"] <= 1 and
+                        1 <= r[name]["epoch"] <= p.EPOCHS for r in runs), "invalid validation results")
+            maxima[name].append(max(r[name]["val_auc"] for r in runs))
+    return {name: int(np.argmax(scores)) for name, scores in maxima.items()}
 
 
 def save_progress(path, payload):
@@ -121,12 +141,12 @@ def save_progress(path, payload):
     os.replace(f.name, path)
 
 
-def search(batches, y, train, valid, folder, stamp):
-    history, best_states = [], None
+def search(batches, y, train, valid, pairs, folder, stamp):
+    history, best_states = [], {}
     path = folder / "progress.pt"
     if path.exists():
         old = torch.load(path, map_location="cpu", weights_only=True)
-        require(old["stamp"] == stamp and old["best"] == winner(old["history"]),
+        require(old["stamp"] == stamp and old["best"] == winners(old["history"]),
                 "stale search checkpoint")
         history, best_states = old["history"], old["states"]
         del old
@@ -136,30 +156,38 @@ def search(batches, y, train, valid, folder, stamp):
         records, states = [], []
         for seed in p.SEEDS:
             start = time.monotonic()
-            stats, state = train_seed(config, seed, batches, y, train, valid)
+            stats, state = train_seed(config, seed, batches, y, train, valid, pairs)
             records.append(stats)
             states.append(state)
             print("setting", idx, stats, "seconds", round(time.monotonic()-start, 1), flush=True)
         history.append(dict(config=config, runs=records))
-        best = winner(history)
-        if idx == best:
-            best_states = states
+        best = winners(history)
+        for name in CRITERIA:
+            if idx == best[name]:
+                best_states[name] = [run[name] for run in states]
         save_progress(path, dict(stamp=stamp, history=history, best=best, states=best_states))
         del states, state
-    require(len(history) == 24 and len(best_states) == 3, "incomplete sweep")
+    require(len(history) == 24 and all(len(best_states[k]) == len(p.SEEDS) for k in CRITERIA),
+            "incomplete sweep")
     return history, best_states
 
 
 def selected_scores(history, states, batches, test):
-    require(len(history) == 24 and len(states) == 3, "test locked until sweep is complete")
-    model = make_model(history[winner(history)]["config"], batches.device)
+    require(len(history) == 24 and all(len(states[k]) == len(p.SEEDS) for k in CRITERIA),
+            "test locked until sweep is complete")
+    best = winners(history)
     loader = DataLoader(test, batch_size=p.BATCH, shuffle=False)
-    out = []
-    for state in states:
-        model.load_state_dict(state)
-        # The upstream label is 1 for correct. The LOTUS risk is 1 for incorrect.
-        out.append(1.0 - predict(model, batches, loader))
-    return np.stack(out)
+    result = {}
+    for name, idx in best.items():
+        model = make_model(history[idx]["config"], batches.device)
+        out = []
+        for state in states[name]:
+            model.load_state_dict(state)
+            # The upstream label is 1 for correct. The LOTUS risk is 1 for incorrect.
+            out.append(1.0 - predict(model, batches, loader))
+        result["risk_" + name] = np.stack(out)
+        del model
+    return result
 
 
 def fit(cell, seed):
@@ -177,13 +205,14 @@ def fit(cell, seed):
     require(not target.exists(), "completed scores already exist")
     labels = man["label"].astype(int).copy()
     labels[test] = -1
-    history, states = search(batches, labels, train, valid, folder, stamp)
+    pairs = validation_pairs(labels[valid], man["prompt_id"][valid])
+    history, states = search(batches, labels, train, valid, pairs, folder, stamp)
     scores = selected_scores(history, states, batches, test)
-    meta = dict(stamp=stamp, history=history, best=winner(history), training_seeds=p.SEEDS)
+    meta = dict(stamp=stamp, history=history, best=winners(history), training_seeds=p.SEEDS)
     p.inp.sc.save_new(target, meta=json.dumps(meta, allow_nan=False), row=test, train=train,
-                      valid=valid, risk=scores, **{k: man[k][test] for k in
+                      valid=valid, **scores, **{k: man[k][test] for k in
                       ("prompt_id", "label", "key", "beam")})
-    print("finished", target, "selected", history[meta["best"]]["config"])
+    print("finished", target, "selected", meta["best"])
 
 
 def profile():

@@ -10,27 +10,52 @@ stats = p.depth.s99
 BOOT = 3000
 
 
+lotus = importlib.import_module("115_actvit_lotus")
+LOTUS = {"window": "Original nine", "all": "Original all",
+         "fit_window": "Fit only, nine", "fit_all": "Fit only, all",
+         "matched_window": "Matched, nine", "matched_all": "Matched, all"}
+
+
+def check_rows(z, man, train, valid, test):
+    for name, rows in (("train", train), ("valid", valid), ("row", test)):
+        require(np.array_equal(z[name], rows), "split mismatch: " + name)
+    for name in ("prompt_id", "label", "key", "beam"):
+        require(np.array_equal(z[name], man[name][test]), "score alignment mismatch: " + name)
+
+
 def load_fit(cell, seed, man):
     ref = p.checked_reference(cell, seed, man)
     train, valid, test = p.split(man, seed)
-    path = p.OUT / cell / str(seed) / "scores.npz"
-    with np.load(path, allow_pickle=False) as z:
+    folder = p.OUT / cell / str(seed)
+    scores = {d: [ref[d]] for d in p.depth.DEPTHS}
+    with np.load(folder / "scores.npz", allow_pickle=False) as z:
         meta = json.loads(str(z["meta"]))
         stamp = meta["stamp"]
-        require(stamp["code"] == p.signature() and stamp["features"]["revision"] == p.REVISION
-                and stamp["features"]["seq"] == man["sha"] and stamp["features"]["cell"] == cell
+        p.check_features(stamp["features"], cell, man)
+        require(stamp["code"] == p.signature() == stamp["features"]["code"]
                 and stamp["seed"] == seed and stamp["reference"] == p.inp.sc.SHA(p.depth.part(cell, seed)),
                 "fit provenance mismatch")
-        require(len(meta["history"]) == 24 and meta["best"] == search.winner(meta["history"])
-                and tuple(meta["training_seeds"]) == p.SEEDS, "wrong selected trial")
-        for name, rows in (("train", train), ("valid", valid), ("row", test)):
-            require(np.array_equal(z[name], rows), "split mismatch: " + name)
-        for name in ("prompt_id", "label", "key", "beam"):
-            require(np.array_equal(z[name], man[name][test]), "score alignment mismatch")
-        risk = z["risk"]
-        require(risk.shape == (len(p.SEEDS), len(test)) and np.isfinite(risk).all()
-                and np.all((risk >= 0) & (risk <= 1)), "incomplete or invalid probabilities")
-    return dict(window=[ref["window"]], all=[ref["all"]], act=risk), test, meta
+        require(len(meta["history"]) == 24 and meta["best"] == search.winners(meta["history"])
+                and tuple(meta["training_seeds"]) == p.SEEDS, "wrong selected trials")
+        check_rows(z, man, train, valid, test)
+        for name in search.CRITERIA:
+            risk = z["risk_" + name]
+            require(risk.shape == (len(p.SEEDS), len(test)) and np.all((risk >= 0) & (risk <= 1)),
+                    "incomplete or invalid ACT probabilities")
+            scores["act_" + name] = risk
+    with np.load(folder / "controls.npz", allow_pickle=False) as z:
+        control = json.loads(str(z["meta"]))
+        require(all(control[k] == stamp[k] for k in ("code", "seed", "reference", "features"))
+                and control["inputs"] == lotus.original_inputs(cell, seed), "unmatched LOTUS sources")
+        check_rows(z, man, train, valid, test)
+        for span in lotus.SPANS:
+            for d in p.depth.DEPTHS:
+                k = span + "_" + d
+                risk = z[k]
+                require(risk.shape == test.shape and np.all((risk >= 0) & (risk <= 1)),
+                        "invalid LOTUS control")
+                scores[k] = [risk]
+    return scores, test, meta
 
 
 def draws(scores, labels, pid, weights):
@@ -47,8 +72,13 @@ def summary(raw):
     out = {}
     for metric_idx, name in enumerate(("within", "mixed_top1")):
         data = {k: 100*v[metric_idx] for k, v in raw.items()}
-        for method in ("window", "all"):
-            data[method + "_minus_act"] = data[method] - data["act"]
+        for method in LOTUS:
+            for rule in search.CRITERIA:
+                data[method + "_minus_act_" + rule] = data[method] - data["act_" + rule]
+        data["act_within_minus_act_pooled"] = data["act_within"] - data["act_pooled"]
+        for d in p.depth.DEPTHS:
+            data["fit_minus_original_" + d] = data["fit_" + d] - data[d]
+            data["matched_minus_fit_" + d] = data["matched_" + d] - data["fit_" + d]
         out[name] = {k: dict(points=float(v[0]), ci95=np.quantile(v[1:], [.025, .975]).tolist())
                      for k, v in data.items()}
     return out
@@ -71,8 +101,8 @@ def report():
             y, pid = man["label"][te], man["prompt_id"][te]
             stamp = meta["stamp"]
             versions.add(tuple(stamp[k] for k in ("torch", "transformers", "sklearn"))
-                         + (stamp["features"]["file"],))
-            selected.append(dict(seed=seed, best=meta["history"][meta["best"]],
+                         + (stamp["features"]["file"], stamp["features"]["matched"]))
+            selected.append(dict(seed=seed, best={k: meta["history"][i] for k, i in meta["best"].items()},
                                  mixed=int(len(stats.question_stats(scores["window"][0], y, pid)[0]))))
             # Average the three test metrics, never average ACT-ViT scores into an ensemble.
             splits.append({k: np.mean([draws(s, y, pid, w) for s in bank], axis=0)
@@ -81,26 +111,39 @@ def report():
         rows.append({k: np.mean([s[k] for s in splits], axis=0) for k in splits[0]})
         tables[cell], settings[cell] = summary(rows[-1]), selected
     tables["overall"] = summary({k: np.mean([r[k] for r in rows], axis=0) for k in rows[0]})
-    result = dict(primary="overall.within.window_minus_act", tables=tables, selected=settings,
-                  bootstrap=BOOT, units="AUROC percent or difference in points")
+    result = dict(primary="overall.within.window_minus_act_pooled",
+                  matched="overall.within.matched_window_minus_act_within",
+                  tables=tables, selected=settings, bootstrap=BOOT, units="percent or percentage points")
     p.save_json(p.OUT / "comparison.json", result)
     lines = ["# LOTUS and ACT-ViT on shared answers", "",
-             "ACT-ViT(s) uses the released grid with grouped validation. Scores average over "
-             "three training seeds within each of five splits. Positive differences favor LOTUS.",
-             "", "The primary comparison is the original nine-block LOTUS within-prompt gap. "
-             "Intervals use a paired question bootstrap conditional on the fitted detectors."]
-    for metric, title in (("within", "Within-prompt AUROC"), ("mixed_top1", "Accuracy of the first choice on mixed questions")):
-        lines += ["", "## " + title, "",
-                  "| Setting | ACT-ViT | LOTUS nine | LOTUS all | Nine gap [95%] | All gap [95%] |",
-                  "|---|---:|---:|---:|---:|---:|"]
-        for cell, table in tables.items():
+             "Both ACT-ViT(s) columns use the same released grid. The column names identify the "
+             "validation criterion. Each score averages three initialization metrics within each of "
+             "five question splits. The four settings have equal weight in the mean.", "",
+             "Original LOTUS uses the entire outer training set. Fit only uses ACT's fitting questions. "
+             "Matched also uses the identical answer token span, excluding the final token. "
+             "Nine and all refer to block coverage.", "",
+             "The primary comparison is original nine-block LOTUS against pooled-selected ACT-ViT "
+             "on within-prompt AUROC. The matched comparison uses nine blocks and within-selected "
+             "ACT-ViT. Positive gaps favor LOTUS. Intervals use 3,000 paired question resamples "
+             "conditional on the fitted detectors. This is an exploratory adaptation."]
+    for metric, title in (("within", "Within-prompt AUROC"),
+                          ("mixed_top1", "Accuracy of the first choice on mixed questions")):
+        lines += ["", "## " + title]
+        for cell in ["overall", *p.CELLS]:
             label = "Four-setting mean" if cell == "overall" else " / ".join(p.inp.names(cell))
-            cells = []
-            for k in ("act", "window", "all", "window_minus_act", "all_minus_act"):
-                item = table[metric][k]
-                cells.append("%.2f" % item["points"] + (" [%.2f, %.2f]" % tuple(item["ci95"])
-                                                         if k.endswith("_act") else ""))
-            lines.append("| " + " | ".join([label] + cells) + " |")
+            items = tables[cell][metric]
+            lines += ["", "### " + label, "",
+                      "ACT-ViT selected by pooled validation scored %.2f. "
+                      "ACT-ViT selected by within-prompt validation scored %.2f." %
+                      (items["act_pooled"]["points"], items["act_within"]["points"]), "",
+                      "| LOTUS | Score | Gap vs pooled selection [95%] | Gap vs within selection [95%] |",
+                      "|---|---:|---:|---:|"]
+            for key, description in LOTUS.items():
+                fields = [description, "%.2f" % items[key]["points"]]
+                for rule in search.CRITERIA:
+                    item = items[key + "_minus_act_" + rule]
+                    fields.append("%.2f [%.2f, %.2f]" % (item["points"], *item["ci95"]))
+                lines.append("| " + " | ".join(fields) + " |")
     (p.OUT / "comparison.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
