@@ -104,12 +104,64 @@ def fit_alignment(X, Y, groups, seed, n_splits=5):
 # Data
 # ---------------------------------------------------------------------------------------------
 
-def load_cross(cross_dir, source, target, dataset, y_t, pid_t):
+def _alllayers_paths(folder, dataset, dirs):
+    for root in dirs:
+        p = os.path.join(root, folder, "%s_alllayers.npz" % dataset)
+        if os.path.exists(p):
+            with np.load(p, allow_pickle=False) as z:
+                if "v95" in z.files:
+                    return [p]
+            vel = p.replace("_alllayers.npz", "_alllayers_velocity.npz")
+            if os.path.exists(vel):
+                return [p, vel]
+    raise SystemExit("no alllayers npz found for %s/%s in %s" % (folder, dataset, dirs))
+
+
+def _streams_drop_embedding(raw):
+    """Drop index 0 (embedding / embedding-to-block-0 diff) matching 110_lotus_depth_fit.scaled_stream."""
+    feats = {
+        "core": raw["core"][:, 1:].astype(np.float32),
+        "static": np.concatenate([raw["q95"][:, 1:], raw["q05"][:, 1:]], axis=2).astype(np.float32),
+        "velocity": np.concatenate([raw["v95"][:, 1:], raw["v05"][:, 1:]], axis=2).astype(np.float32),
+    }
+    bad = {k: int((~np.isfinite(v)).sum()) for k, v in feats.items()}
+    if any(bad.values()):
+        raise SystemExit("non-finite entries in all-block features %s" % bad)
+    return feats
+
+
+def load_alllayers_self(m, folder, dataset, data_dir, alllayers_dirs):
+    """Load self-read all-block features (index 0 dropped) + labels/prompt_id from sequences file."""
+    import torch
+    seq_path = os.path.join(data_dir, folder, "%s_sequences_v1.pt" % dataset)
+    seq = torch.load(seq_path, weights_only=False, map_location="cpu")
+    y = np.asarray(seq["all_hallucination_flag"], dtype=int)
+    pid = np.asarray(seq["prompt_id"], dtype=int)
+    known, _ = m["s44"].derive_is_known(y, pid)
+    paths = _alllayers_paths(folder, dataset, alllayers_dirs)
+    raw, rows = {}, None
+    for path in paths:
+        with np.load(path, allow_pickle=False) as z:
+            r = np.asarray(z["beam_row"])
+            assert np.array_equal(np.sort(r), np.arange(len(y))), "incomplete beam rows in " + path
+            assert rows is None or np.array_equal(rows, r), "split streams disagree in " + path
+            rows = r
+            assert np.array_equal(np.asarray(z["label"]).astype(int), y[rows]), "label mismatch in " + path
+            assert np.array_equal(np.asarray(z["prompt_id"]).astype(int), pid[rows]), "prompt_id mismatch in " + path
+            inv = np.argsort(rows)
+            for k in ("core", "q95", "q05", "v95", "v05"):
+                if k in z.files:
+                    raw[k] = np.asarray(z[k]) if np.array_equal(rows, np.arange(len(rows))) else np.asarray(z[k])[inv]
+    return {"feats": _streams_drop_embedding(raw), "y": y, "pid": pid, "known": known}
+
+
+def load_cross(cross_dir, source, target, dataset, y_t, pid_t, all_layers=False, source_feats=None):
     """S's features while S reads T's answers, in T's row order, as the three triple_concat tensors."""
-    path = os.path.join(cross_dir, "%s_reads_%s" % (source, target), "%s_window.npz" % dataset)
+    suffix = "alllayers" if all_layers else "window"
+    path = os.path.join(cross_dir, "%s_reads_%s" % (source, target), "%s_%s.npz" % (dataset, suffix))
     if not os.path.exists(path):
-        raise SystemExit("%s not found -- run 65_extract_cross_read.py --reader %s --generator %s"
-                         % (path, source, target))
+        raise SystemExit("%s not found -- run 65_extract_cross_read.py --reader %s --generator %s%s"
+                         % (path, source, target, " --all-layers" if all_layers else ""))
     z = np.load(path)
     rows = np.asarray(z["generator_row"])
     if not np.array_equal(rows, np.arange(len(y_t))):
@@ -119,6 +171,14 @@ def load_cross(cross_dir, source, target, dataset, y_t, pid_t):
             np.array_equal(np.asarray(z["prompt_id"]).astype(np.int64), pid_t.astype(np.int64))):
         raise SystemExit("labels or question ids in the cross file do not match the target's pinned "
                          "features row for row")
+    if all_layers:
+        feats = _streams_drop_embedding({k: z[k] for k in ("core", "q95", "q05", "v95", "v05")})
+        if source_feats is not None:
+            for k in feats:
+                if feats[k].shape[1:] != source_feats[k].shape[1:]:
+                    raise SystemExit("cross feature shape %s disagrees with source %s for stream %s"
+                                     % (feats[k].shape[1:], source_feats[k].shape[1:], k))
+        return feats
     feats = {"core": z["static_max"].astype(np.float32),
              "static": np.concatenate([z["static_q95"], z["static_q05"]], axis=2).astype(np.float32),
              "velocity": np.concatenate([z["velocity_q95"], z["velocity_q05"]], axis=2).astype(np.float32)}
@@ -137,6 +197,19 @@ def exclude_questions(tr_idx, pid, drop):
 # ---------------------------------------------------------------------------------------------
 # One seed
 # ---------------------------------------------------------------------------------------------
+
+def first_choice_mixed(scores, y, pid):
+    """Fraction of mixed questions whose lowest-risk candidate is correct (label == 0)."""
+    correct = 0
+    total = 0
+    for q in np.unique(pid):
+        idx = np.flatnonzero(pid == q)
+        if np.any(y[idx] == 0) and np.any(y[idx] == 1):
+            total += 1
+            best = idx[np.argmin(scores[idx])]
+            correct += int(y[best] == 0)
+    return float(correct / total) if total else None
+
 
 def score_seed(m, c, spec, S, T, X, seed, readout="RF"):
     """S, T: dicts with feats, y, pid, known. X: S's features on T's answers (T's row order)."""
@@ -175,7 +248,8 @@ def score_seed(m, c, spec, S, T, X, seed, readout="RF"):
     for row in ROWS:
         wp = c["within_prompt_auroc"](scores[row], y, pid)
         out[row] = {"pooled_auroc": float(c["pooled_auroc"](scores[row], y)),
-                    "within_prompt_auroc": wp["within_prompt_auroc"]}
+                    "within_prompt_auroc": wp["within_prompt_auroc"],
+                    "first_choice_mixed": first_choice_mixed(scores[row], y, pid)}
     return out
 
 
@@ -184,8 +258,10 @@ def summarize(per_seed):
     for row in ROWS:
         p = np.array([r[row]["pooled_auroc"] for r in per_seed])
         w = [r[row]["within_prompt_auroc"] for r in per_seed if r[row]["within_prompt_auroc"] is not None]
+        fc = [r[row]["first_choice_mixed"] for r in per_seed if r[row].get("first_choice_mixed") is not None]
         s[row] = {"pooled_mean": float(p.mean()), "pooled_std": float(p.std()),
-                  "within_mean": float(np.mean(w)) if w else None}
+                  "within_mean": float(np.mean(w)) if w else None,
+                  "first_choice_mixed_mean": float(np.mean(fc)) if fc else None}
     s["alignment_cv_r2_mean"] = float(np.mean([r["alignment"]["cv_r2"] for r in per_seed]))
     s["alignment_test_r2_mean"] = float(np.mean([r["alignment"]["test_r2"] for r in per_seed]))
     return s
@@ -206,7 +282,8 @@ def reference_check(per_seed, target, dataset, readout):
 
 # ---------------------------------------------------------------------------------------------
 
-def run(source, target, dataset, data_dir, cross_dir, out_dir, readout, seeds=None):
+def run(source, target, dataset, data_dir, cross_dir, out_dir, readout, seeds=None,
+        all_layers=False, alllayers_dirs=None):
     m = mods()
     import methods.base as B
     c = B.canonical()
@@ -216,14 +293,23 @@ def run(source, target, dataset, data_dir, cross_dir, out_dir, readout, seeds=No
     dst = os.path.join(out_dir, "cross_%s_to_%s_%s_%s.json" % (source, target, dataset, readout))
     s61._retry_os(lambda: os.makedirs(out_dir, exist_ok=True), "creating %s" % out_dir)
 
-    def load(folder):
-        f, y, pid, known = m["s44"].load_new_dataset(dataset, data_dir, folder, condition=CONDITION)
-        return {"feats": f, "y": np.asarray(y, dtype=int), "pid": np.asarray(pid), "known": known}
-
-    S, T = load(source), load(target)
-    X = load_cross(cross_dir, source, target, dataset, T["y"], T["pid"])
-    print("  [%s -> %s / %s] source %d answers, target %d answers | %s | readout %s | seeds %s"
-          % (source, target, dataset, len(S["y"]), len(T["y"]), CONDITION, readout, seeds), flush=True)
+    if all_layers:
+        dirs = alllayers_dirs or [os.path.abspath(os.path.join(HERE, "..", "data-alllayers")),
+                                  os.path.abspath(os.path.join(HERE, "..", "data-lotus-depth"))]
+        S = load_alllayers_self(m, source, dataset, data_dir, dirs)
+        T = load_alllayers_self(m, target, dataset, data_dir, dirs)
+        X = load_cross(cross_dir, source, target, dataset, T["y"], T["pid"],
+                       all_layers=True, source_feats=S["feats"])
+    else:
+        def load(folder):
+            f, y, pid, known = m["s44"].load_new_dataset(dataset, data_dir, folder, condition=CONDITION)
+            return {"feats": f, "y": np.asarray(y, dtype=int), "pid": np.asarray(pid), "known": known}
+        S, T = load(source), load(target)
+        X = load_cross(cross_dir, source, target, dataset, T["y"], T["pid"])
+    mode = "alllayers" if all_layers else "window"
+    print("  [%s -> %s / %s | %s] source %d answers %s, target %d answers %s | %s | readout %s | seeds %s"
+          % (source, target, dataset, mode, len(S["y"]), S["feats"]["core"].shape[1:],
+             len(T["y"]), T["feats"]["core"].shape[1:], CONDITION, readout, seeds), flush=True)
 
     per_seed, t0 = [], time.time()
     for seed in seeds:
@@ -231,25 +317,31 @@ def run(source, target, dataset, data_dir, cross_dir, out_dir, readout, seeds=No
         r = score_seed(m, c, spec, S, T, X, seed, readout)
         r["seconds"] = round(time.time() - t1, 1)
         per_seed.append(r)
-        print("    seed %-3d in-model %.4f | aligned %.4f | naive %.4f | proxy %.4f | map R2 cv %.3f test %.3f"
-              " | source train -%d answers (%.0fs)"
-              % (seed, r["in_model"]["pooled_auroc"], r["aligned"]["pooled_auroc"], r["naive"]["pooled_auroc"],
-                 r["proxy"]["pooled_auroc"], r["alignment"]["cv_r2"], r["alignment"]["test_r2"],
+        print("    seed %-3d in-model %.4f (w %.4f) | aligned %.4f (w %.4f) | naive %.4f | proxy %.4f"
+              " | map R2 cv %.3f test %.3f | source train -%d answers (%.0fs)"
+              % (seed, r["in_model"]["pooled_auroc"], r["in_model"]["within_prompt_auroc"] or float("nan"),
+                 r["aligned"]["pooled_auroc"], r["aligned"]["within_prompt_auroc"] or float("nan"),
+                 r["naive"]["pooled_auroc"], r["proxy"]["pooled_auroc"],
+                 r["alignment"]["cv_r2"], r["alignment"]["test_r2"],
                  r["source_train_removed"], r["seconds"]), flush=True)
         s61._write_result(dst, {"source": source, "target": target, "dataset": dataset, "readout": readout,
+                                "all_layers": bool(all_layers),
                                 "condition": CONDITION, "seeds": seeds, "per_seed": per_seed,
                                 "complete": False})
 
     summ = summarize(per_seed)
-    ref = reference_check(per_seed, target, dataset, readout)
+    ref = ({"status": "skipped (all-layers mode)"} if all_layers
+           else reference_check(per_seed, target, dataset, readout))
     print("\n  pooled AUROC on %s's test answers (mean +- std over %d seeds):" % (target, len(seeds)))
     for row in ROWS:
-        print("    %-9s %.4f +- %.4f   within-question %s"
+        print("    %-9s %.4f +- %.4f   within-question %s   mixed-top1 %s"
               % (row, summ[row]["pooled_mean"], summ[row]["pooled_std"],
-                 "%.4f" % summ[row]["within_mean"] if summ[row]["within_mean"] is not None else "n/a"))
+                 "%.4f" % summ[row]["within_mean"] if summ[row]["within_mean"] is not None else "n/a",
+                 "%.4f" % summ[row]["first_choice_mixed_mean"] if summ[row]["first_choice_mixed_mean"] is not None else "n/a"))
     print("  alignment R2: cv %.3f, test %.3f" % (summ["alignment_cv_r2_mean"], summ["alignment_test_r2_mean"]))
     print("  in-model reproduces the flatten control: %s" % json.dumps(ref))
     s61._write_result(dst, {"source": source, "target": target, "dataset": dataset, "readout": readout,
+                            "all_layers": bool(all_layers),
                             "condition": CONDITION, "seeds": seeds, "per_seed": per_seed, "summary": summ,
                             "reference_check": ref, "complete": True,
                             "elapsed_seconds": round(time.time() - t0, 1)})
@@ -321,6 +413,33 @@ def self_test():
           "(map R2 %.2f)" % (r["in_model"]["pooled_auroc"], r["aligned"]["pooled_auroc"],
                              r["proxy"]["pooled_auroc"], r["naive"]["pooled_auroc"], r["alignment"]["cv_r2"]))
 
+    # Variable-layer all-block check (drops index 0 embedding, heterogeneous depths 12 vs 16).
+    def make_raw(width, L1, emb_seed, noise_seed, latent):
+        g = np.random.default_rng(emb_seed)
+        gn = np.random.default_rng(noise_seed)
+        def mk(L, F):
+            A = g.standard_normal((L, 1))
+            B_ = g.standard_normal((k, F))
+            return (np.einsum("nk,kf->nf", latent, B_)[:, None, :] * A[None, :, :]
+                    + 0.5 * gn.standard_normal((len(latent), L, F))).astype(np.float32)
+        return {"core": mk(L1, width), "q95": mk(L1, width), "q05": mk(L1, width),
+                "v95": mk(L1 - 1, width), "v05": mk(L1 - 1, width)}
+
+    s_lat = rng.standard_normal((nq * per_q, k))
+    s_y = rng.integers(0, 2, size=nq * per_q)
+    s_lat[:, 0] += 2.5 * s_y
+    s_pid = np.repeat(np.arange(nq), per_q)
+    s_known, _ = m["s44"].derive_is_known(s_y, s_pid)
+    S_al = {"feats": _streams_drop_embedding(make_raw(10, 13, 11, 12, s_lat)), "y": s_y, "pid": s_pid, "known": s_known}
+    T_al = {"feats": _streams_drop_embedding(make_raw(8, 17, 13, 14, lat_t)), "y": T["y"], "pid": T["pid"], "known": T["known"]}
+    X_al = _streams_drop_embedding(make_raw(10, 13, 11, 15, lat_t))
+    assert S_al["feats"]["core"].shape[1] == 12 and T_al["feats"]["core"].shape[1] == 16
+    assert X_al["core"].shape[1] == 12 and S_al["feats"]["velocity"].shape[1] == 11
+    ra = score_seed(m, c, spec, S_al, T_al, X_al, 42)
+    assert ra["in_model"]["pooled_auroc"] > 0.80 and ra["aligned"]["pooled_auroc"] > 0.75, ra
+    print("  [PASS] all-block heterogeneous-depth (12 vs 16): in-model %.3f, aligned %.3f, naive %.3f"
+          % (ra["in_model"]["pooled_auroc"], ra["aligned"]["pooled_auroc"], ra["naive"]["pooled_auroc"]))
+
     s = summarize([r, r])
     assert set(ROWS) <= set(s) and reference_check([r], "no-model", "no-ds", "RF")["status"].startswith("not")
     print("  [PASS] summary and reference check")
@@ -336,9 +455,13 @@ def main():
     ap.add_argument("--dataset", choices=["truthfulqa", "tydiqa_gp", "nq_open", "triviaqa"])
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--cross-dir", default=DEFAULT_CROSS)
-    ap.add_argument("--out-dir", default=DEFAULT_OUT)
+    ap.add_argument("--out-dir", default=None)
     ap.add_argument("--readout", default="RF", choices=["RF", "LR"])
     ap.add_argument("--seeds", nargs="+", type=int, default=None)
+    ap.add_argument("--all-layers", action="store_true",
+                    help="use all-block summaries (index 0 dropped) and *_alllayers.npz cross-read files")
+    ap.add_argument("--alllayers-dirs", default=None,
+                    help="comma-separated dirs holding self-read *_alllayers.npz files")
     a = ap.parse_args()
     if a.self_test:
         raise SystemExit(0 if self_test() else 1)
@@ -349,7 +472,10 @@ def main():
         import yaml
         with open(os.path.join(HERE, "config.yaml")) as f:
             data_dir = yaml.safe_load(f)["output"]["data_dir"]
-    run(a.source, a.target, a.dataset, data_dir, a.cross_dir, a.out_dir, a.readout, a.seeds)
+    out_dir = a.out_dir or (os.path.join(HERE, "results", "cross_model_alllayers") if a.all_layers else DEFAULT_OUT)
+    al_dirs = [d.strip() for d in a.alllayers_dirs.split(",") if d.strip()] if a.alllayers_dirs else None
+    run(a.source, a.target, a.dataset, data_dir, a.cross_dir, out_dir, a.readout, a.seeds,
+        all_layers=a.all_layers, alllayers_dirs=al_dirs)
 
 
 if __name__ == "__main__":

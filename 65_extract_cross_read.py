@@ -128,6 +128,13 @@ def pool_window(hidden_states_j, s, e):
             "velocity_q95": p["v95"], "velocity_q05": p["v05"]}
 
 
+def pool_all_layers(hidden_states_j, s, e, n_layers_plus1):
+    """Pool every hidden-state index 0..L_tot over answer tokens s:e (matches 57_extract_all_layers)."""
+    h = np.stack([np.asarray(hidden_states_j[i][s:e], dtype=np.float32) for i in range(n_layers_plus1)])
+    p = s57.pool_answer(h, ("core", "static", "velocity"))
+    return {"core": p["core"], "q95": p["q95"], "q05": p["q05"], "v95": p["v95"], "v05": p["v05"]}
+
+
 def agreement(a, b):
     x, z = np.asarray(a, dtype=np.float64).ravel(), np.asarray(b, dtype=np.float64).ravel()
     ok = np.isfinite(x) & np.isfinite(z)
@@ -137,20 +144,62 @@ def agreement(a, b):
 
 
 ARRAYS = ("static_max", "static_q95", "static_q05", "velocity_q95", "velocity_q05")
+ALL_ARRAYS = ("core", "q95", "q05", "v95", "v05")
+
+
+def _find_pinned_alllayers(reader, dataset, alllayers_dirs):
+    """Return list of npz paths (main, optional _velocity companion) for reader/dataset, or None."""
+    for root in alllayers_dirs:
+        p = os.path.join(root, reader, "%s_alllayers.npz" % dataset)
+        if os.path.exists(p):
+            with np.load(p, allow_pickle=False) as z:
+                if "v95" in z.files:
+                    return [p]
+            vel = p.replace("_alllayers.npz", "_alllayers_velocity.npz")
+            if os.path.exists(vel):
+                return [p, vel]
+    return None
+
+
+def _load_pinned_alllayers_rows(paths, prows):
+    """Load selected beam_row entries (restoring sequences order) from 57_extract_all_layers output."""
+    out = {}
+    for path in paths:
+        with np.load(path, allow_pickle=False) as z:
+            r = np.asarray(z["beam_row"])
+            inv = np.empty(len(r), dtype=np.int64)
+            inv[r] = np.arange(len(r))
+            sel = inv[np.asarray(prows)]
+            pid = np.asarray(z["prompt_id"])[sel]
+            for k in ALL_ARRAYS:
+                if k in z.files:
+                    out[k] = np.asarray(z[k])[sel]
+            out.setdefault("prompt_id", pid)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
 # GPU work
 # ---------------------------------------------------------------------------------------------
 
-def read_answers(model, reader_tok, reader_prompts, jobs, device, D, log_every=50, label=""):
+def read_answers(model, reader_tok, reader_prompts, jobs, device, D, log_every=50, label="",
+                 all_layers=False, n_layers_plus1=None):
     """jobs: list of (question, [(row, reader_answer_ids), ...]). Returns {array: (n_rows, L, D)}
     indexed by position in the flattened job order, plus the row order."""
     import torch
     rows = [r for _, items in jobs for r, _ in items]
     pos = {r: i for i, r in enumerate(rows)}
-    store = {a: np.full((len(rows), 8 if a.startswith("velocity") else 9, D), np.nan, dtype=np.float16)
-             for a in ARRAYS}
+    if all_layers:
+        assert n_layers_plus1 and n_layers_plus1 >= 25
+        arrays = ALL_ARRAYS
+        store = {a: np.full((len(rows), n_layers_plus1 - int(a.startswith("v")), D),
+                            np.nan, dtype=np.float16) for a in arrays}
+        indices = list(range(n_layers_plus1))
+    else:
+        arrays = ARRAYS
+        store = {a: np.full((len(rows), 8 if a.startswith("velocity") else 9, D),
+                            np.nan, dtype=np.float16) for a in arrays}
+        indices = WINDOW
     pad = reader_tok.eos_token_id if reader_tok.pad_token_id is None else reader_tok.pad_token_id
     t0 = time.time()
     for gi, (q, items) in enumerate(jobs):
@@ -169,10 +218,9 @@ def read_answers(model, reader_tok, reader_prompts, jobs, device, D, log_every=5
             if not ids:
                 continue                      # stays NaN: nothing to pool
             s, e = len(prompt), len(prompt) + len(ids)
-            # Slice the answer tokens on the GPU; only nine (T, D) arrays cross to the host.
-            hs = {i: out.hidden_states[i][j, s:e].float().cpu().numpy() for i in WINDOW}
-            p = pool_window(hs, 0, e - s)
-            for a in ARRAYS:
+            hs = {i: out.hidden_states[i][j, s:e].float().cpu().numpy() for i in indices}
+            p = pool_all_layers(hs, 0, e - s, n_layers_plus1) if all_layers else pool_window(hs, 0, e - s)
+            for a in arrays:
                 store[a][pos[r]] = p[a]
         del out
         if log_every and (gi + 1) % log_every == 0:
@@ -182,15 +230,18 @@ def read_answers(model, reader_tok, reader_prompts, jobs, device, D, log_every=5
     return store, rows
 
 
-def run(reader, generator, dataset, data_dir, out_dir, device, check_questions, limit):
+def run(reader, generator, dataset, data_dir, out_dir, device, check_questions, limit,
+        all_layers=False, alllayers_dirs=None, allow_no_pinned_preflight=False):
     import torch
     import yaml
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     if reader == generator:
         raise SystemExit("reader and generator are the same model; the preflight already covers that")
+    suffix = "alllayers" if all_layers else "window"
+    arrays = ALL_ARRAYS if all_layers else ARRAYS
     dst_dir = os.path.join(out_dir, "%s_reads_%s" % (reader, generator))
-    dst = os.path.join(dst_dir, "%s_window.npz" % dataset)
+    dst = os.path.join(dst_dir, "%s_%s.npz" % (dataset, suffix))
     if os.path.exists(dst):
         raise SystemExit("refusing: %s exists" % dst)
     with open(os.path.join(HERE, "config.yaml")) as f:
@@ -214,14 +265,15 @@ def run(reader, generator, dataset, data_dir, out_dir, device, check_questions, 
                          "prompt_ids do not refer to the same questions. Question %d, %s"
                          % (len(bad), bad[:5], q, describe_mismatch(_prompt_text(rtok, rprompts[q]),
                                                                     _prompt_text(gtok, gprompts[q]))))
-    print("  [%s reads %s / %s] %d questions, prompts identical in both files"
-          % (reader, generator, dataset, len(rprompts)), flush=True)
+    print("  [%s reads %s / %s | %s] %d questions, prompts identical in both files"
+          % (reader, generator, dataset, suffix, len(rprompts)), flush=True)
 
     model = AutoModelForCausalLM.from_pretrained(ids_of[reader], dtype=torch.bfloat16,
                                                  trust_remote_code=True).to(device)
     model.eval()
     D = model.config.hidden_size
-    assert model.config.num_hidden_layers + 1 > max(WINDOW)
+    L1 = int(model.config.num_hidden_layers) + 1
+    assert L1 > max(WINDOW)
 
     def group(seq, tok_from, n_questions):
         by_q = {}
@@ -240,51 +292,87 @@ def run(reader, generator, dataset, data_dir, out_dir, device, check_questions, 
         qs = sorted(by_q)[:n_questions] if n_questions else sorted(by_q)
         return [(q, by_q[q]) for q in qs], stats
 
-    # Preflight: the reader reads its own answers through this route and must reproduce its pinned
-    # features.
-    t0 = time.time()
-    pjobs, pstats = group(rseq, rtok, check_questions)
-    pstore, prows = read_answers(model, rtok, rprompts, pjobs, device, D, log_every=0)
-    pinned = np.load(os.path.join(data_dir, reader, "%s_phase2_features.npz" % dataset))
-    if not np.array_equal(np.asarray(pinned["prompt_id"])[prows],
-                          np.asarray([int(rseq["prompt_id"][r]) for r in prows])):
-        raise SystemExit("pinned features are not in sequences order -- cannot run the preflight")
-    pre = {a: agreement(pstore[a], np.asarray(pinned[a])[prows]) for a in ARRAYS}
-    pre_ok = all(v["corr"] is not None and v["corr"] >= CHECK_CORR for v in pre.values())
-    print("  PREFLIGHT (reader reads itself, %d questions, %d answers, %.0fs): %s -> %s"
-          % (len(pjobs), len(prows), time.time() - t0, json.dumps(pre), "PASS" if pre_ok else "FAIL"),
-          flush=True)
-    if not pre_ok:
-        raise SystemExit("preflight failed: the decode/re-encode/pool route does not reproduce the "
-                         "reader's own pinned features")
-    del pinned
+    # Preflight: compare self-read against pinned features when available.
+    pre_info = None
+    if all_layers:
+        dirs = alllayers_dirs or [os.path.abspath(os.path.join(HERE, "..", "data-alllayers")),
+                                  os.path.abspath(os.path.join(HERE, "..", "data-lotus-depth"))]
+        pinned_paths = _find_pinned_alllayers(reader, dataset, dirs)
+        if pinned_paths is None:
+            if not allow_no_pinned_preflight:
+                raise SystemExit("no pinned alllayers file for %s/%s in %s (pass --allow-no-pinned-preflight "
+                                 "on an external GPU host that only has sequences_v1.pt)"
+                                 % (reader, dataset, dirs))
+            print("  PREFLIGHT WARNING: no pinned alllayers file found; skipping correlation check "
+                  "(prompt identity & finiteness checks remain active).", flush=True)
+            pre_info = {"skipped": True, "reason": "no pinned alllayers file present"}
+        else:
+            t0 = time.time()
+            pjobs, pstats = group(rseq, rtok, check_questions)
+            pstore, prows = read_answers(model, rtok, rprompts, pjobs, device, D, log_every=0,
+                                         all_layers=True, n_layers_plus1=L1)
+            ref = _load_pinned_alllayers_rows(pinned_paths, prows)
+            if not np.array_equal(ref["prompt_id"], np.asarray([int(rseq["prompt_id"][r]) for r in prows])):
+                raise SystemExit("pinned alllayers features are not aligned with sequences prompt_id")
+            pre = {a: agreement(pstore[a], ref[a]) for a in arrays}
+            pre_ok = all(v["corr"] is not None and v["corr"] >= CHECK_CORR for v in pre.values())
+            print("  PREFLIGHT (reader reads itself, all %d layers, %d questions, %d answers, %.0fs): %s -> %s"
+                  % (L1, len(pjobs), len(prows), time.time() - t0, json.dumps(pre),
+                     "PASS" if pre_ok else "FAIL"), flush=True)
+            if not pre_ok:
+                raise SystemExit("preflight failed: alllayers route does not reproduce pinned features")
+            pre_info = {"answers": len(prows), "agreement": pre,
+                        "roundtrip_same_ids": pstats["roundtrip_same_ids"], "pinned": pinned_paths}
+    else:
+        t0 = time.time()
+        pjobs, pstats = group(rseq, rtok, check_questions)
+        pstore, prows = read_answers(model, rtok, rprompts, pjobs, device, D, log_every=0)
+        pinned = np.load(os.path.join(data_dir, reader, "%s_phase2_features.npz" % dataset))
+        if not np.array_equal(np.asarray(pinned["prompt_id"])[prows],
+                              np.asarray([int(rseq["prompt_id"][r]) for r in prows])):
+            raise SystemExit("pinned features are not in sequences order -- cannot run the preflight")
+        pre = {a: agreement(pstore[a], np.asarray(pinned[a])[prows]) for a in arrays}
+        pre_ok = all(v["corr"] is not None and v["corr"] >= CHECK_CORR for v in pre.values())
+        print("  PREFLIGHT (reader reads itself, %d questions, %d answers, %.0fs): %s -> %s"
+              % (len(pjobs), len(prows), time.time() - t0, json.dumps(pre),
+                 "PASS" if pre_ok else "FAIL"), flush=True)
+        if not pre_ok:
+            raise SystemExit("preflight failed: the decode/re-encode/pool route does not reproduce the "
+                             "reader's own pinned features")
+        del pinned
+        pre_info = {"answers": len(prows), "agreement": pre,
+                    "roundtrip_same_ids": pstats["roundtrip_same_ids"]}
 
     jobs, stats = group(gseq, gtok, limit)
     t1 = time.time()
-    store, rows = read_answers(model, rtok, rprompts, jobs, device, D, label="cross")
+    store, rows = read_answers(model, rtok, rprompts, jobs, device, D, label="cross",
+                               all_layers=all_layers, n_layers_plus1=L1)
     order = np.argsort(np.asarray(rows), kind="stable")
     rows = np.asarray(rows)[order]
     store = {a: v[order] for a, v in store.items()}
-    nonfinite = {a: int((~np.isfinite(store[a])).sum()) for a in ARRAYS}
+    nonfinite = {a: int((~np.isfinite(store[a])).sum()) for a in arrays}
 
     os.makedirs(dst_dir, exist_ok=True)
     gy = np.asarray(gseq["all_hallucination_flag"], dtype=int)
     gp = np.asarray(gseq["prompt_id"], dtype=int)
-    np.savez_compressed(dst, generator_row=rows, prompt_id=gp[rows], label=gy[rows], **store)
-    meta = {"reader": reader, "generator": generator, "dataset": dataset,
+    extra = {"layer_index": np.arange(L1)} if all_layers else {}
+    saver = np.savez if all_layers else np.savez_compressed
+    saver(dst, generator_row=rows, prompt_id=gp[rows], label=gy[rows], **extra, **store)
+    meta = {"reader": reader, "generator": generator, "dataset": dataset, "all_layers": bool(all_layers),
             "n_answers": int(len(rows)), "n_generator_answers": int(len(gy)),
-            "hidden_state_indices": WINDOW, "hidden_size": int(D),
-            "answer_stats": stats, "preflight_self_read": {"answers": len(prows), "agreement": pre,
-                                                          "roundtrip_same_ids": pstats["roundtrip_same_ids"]},
+            "n_layers_plus_embedding": int(L1),
+            "hidden_state_indices": list(range(L1)) if all_layers else WINDOW,
+            "hidden_size": int(D),
+            "answer_stats": stats, "preflight_self_read": pre_info,
             "nonfinite_entries": nonfinite, "elapsed_seconds": round(time.time() - t1, 1),
             "note": "rows follow the generator's sequences order (generator_row); labels are the "
-                    "generator's own; features are the reader's hidden states"}
+                    "generator's own; features are the reader's hidden states"
+                    + (" (index 0 is embedding output; drop index 0 for all-block LOTUS)" if all_layers else "")}
     with open(dst.replace(".npz", ".json"), "w") as f:
         json.dump(meta, f, indent=2)
-    print("\n  wrote %s  (%.1f GB, answers %d, empty %d, eos appended %d, non-finite %s; preflight "
-          "re-encoded ids identical %d/%d)"
+    print("\n  wrote %s  (%.1f GB, answers %d, empty %d, eos appended %d, non-finite %s)"
           % (dst, os.path.getsize(dst) / 1024 ** 3, len(rows), stats["empty"], stats["eos_appended"],
-             nonfinite, pstats["roundtrip_same_ids"], len(prows)))
+             nonfinite))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -355,6 +443,12 @@ def self_test():
     assert np.allclose(p["static_q05"][0], 1600.0 + 5 + 0.1)          # q05 of 5,6,7 is 5.1
     print("  [PASS] pooling reads indices 16..24 and answer tokens only; update is h[i+1]-h[i]")
 
+    pa = pool_all_layers(hs, 5, 8, 29)
+    assert pa["core"].shape == (29, D) and pa["v95"].shape == (28, D)
+    assert np.allclose(pa["v95"], 100.0) and np.allclose(pa["q05"][16], 1600.0 + 5 + 0.1)
+    assert list(pa["core"][:, 0]) == [i * 100.0 + 7 for i in range(29)]
+    print("  [PASS] all-layers pooling preserves indices 0..L_tot and answer tokens only")
+
     a = np.arange(12.0).reshape(3, 4)
     assert abs(agreement(a, a + 1e-6)["corr"] - 1.0) < 1e-12
     print("  [PASS] agreement")
@@ -373,6 +467,12 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--check-questions", type=int, default=20)
     ap.add_argument("--limit", type=int, default=None, help="first N questions (timing runs only)")
+    ap.add_argument("--all-layers", action="store_true",
+                    help="extract and pool all hidden states 0..L_tot (saves <dataset>_alllayers.npz)")
+    ap.add_argument("--alllayers-dirs", default=None,
+                    help="comma-separated dirs holding pinned self-read *_alllayers.npz for preflight")
+    ap.add_argument("--allow-no-pinned-preflight", action="store_true",
+                    help="allow skipping self-read correlation check on external hosts with sequences only")
     a = ap.parse_args()
     if a.self_test:
         raise SystemExit(0 if self_test() else 1)
@@ -383,7 +483,10 @@ def main():
         import yaml
         with open(os.path.join(HERE, "config.yaml")) as f:
             data_dir = yaml.safe_load(f)["output"]["data_dir"]
-    run(a.reader, a.generator, a.dataset, data_dir, a.out_dir, a.device, a.check_questions, a.limit)
+    al_dirs = [d.strip() for d in a.alllayers_dirs.split(",") if d.strip()] if a.alllayers_dirs else None
+    run(a.reader, a.generator, a.dataset, data_dir, a.out_dir, a.device, a.check_questions, a.limit,
+        all_layers=a.all_layers, alllayers_dirs=al_dirs,
+        allow_no_pinned_preflight=a.allow_no_pinned_preflight)
 
 
 if __name__ == "__main__":
