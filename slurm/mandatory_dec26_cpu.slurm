@@ -1,5 +1,8 @@
 #!/bin/bash
 #SBATCH --job-name=mand_dec26
+#SBATCH --account=sibrahim
+#SBATCH -p normal
+#SBATCH --nodes=1
 #SBATCH --output=slurm_logs/%x_%j.out
 #SBATCH --error=slurm_logs/%x_%j.err
 #SBATCH --ntasks=1
@@ -40,18 +43,27 @@ echo "git_head=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 OUT_ROOT="${OUT_ROOT:-../results_dec26_mandatory}"
 mkdir -p "$OUT_ROOT" || exit 1
 
+if [ -z "${REF_ROOT:-}" ]; then
+    if [[ "${CELL:-}" == *n ]]; then
+        REF_ROOT="../hallucination-detection-nq/results/lotus_depth"
+    else
+        REF_ROOT="../hallucination-detection/results/lotus_depth"
+    fi
+fi
+echo "ref_root=${REF_ROOT} out_root=${OUT_ROOT}"
+
 case "${MODE:-}" in
     e11)
         "$PY" 128_e11_output_plus_lotus.py \
             --cell "${CELL}" --seed "${SEED}" \
             --iv-dir "${IV_DIR:-../hallucination-detection/results/incremental_value}" \
-            --ref-root "${REF_ROOT:-../results_dec24/ref_splits}" \
+            --ref-root "${REF_ROOT}" \
             --out-dir "${OUT_ROOT}/package_b" || exit 1
         ;;
     e12)
         "$PY" 129_e12_notucker_control.py \
             --cell "${CELL}" --seed "${SEED}" \
-            --ref-root "${REF_ROOT:-../results_dec24/ref_splits}" \
+            --ref-root "${REF_ROOT}" \
             --out-dir "${OUT_ROOT}/package_c" || exit 1
         ;;
     e14)

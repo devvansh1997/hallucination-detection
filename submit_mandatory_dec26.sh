@@ -65,7 +65,7 @@ if [ "$MODE_SEL" = "all" ] || [ "$MODE_SEL" = "e11" ]; then
     echo "=== E1-1 (6 cells x 5 seeds = 30 CPU jobs) ==="
     for c in "${E11_CELLS[@]}"; do
         mem="90G"; wall="04:00:00"
-        if [ "${c:1:1}" = "n" ]; then mem="150G"; wall="08:00:00"; fi
+        if [ "${c:1:1}" = "n" ]; then mem="180G"; wall="08:00:00"; fi
         for s in "${SEEDS[@]}"; do
             jid=$(sub "e11_${c}_s${s}" "$mem" "$wall" "MODE=e11,CELL=${c},SEED=${s}")
             echo "  e11_${c}_s${s} -> ${jid} (${mem}, ${wall})"
