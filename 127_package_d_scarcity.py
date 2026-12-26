@@ -198,6 +198,23 @@ def audit_only(args):
     print(f"Wrote {out_dir / 'e04_scarcity_audit.json'} and .md")
 
 
+def verify_matched_provenance(info, cell, man, matched_root):
+    """Validate matched.npz states.json against its own executing checkout
+    (actvit-check for qt/qy/lt/ly; actvit-ext for ft/fy), since 112_actvit_protocol.py
+    later added cell configs without altering matched.npz extraction."""
+    require(info["seq"] == man["sha"] and info["cell"] == cell and info["revision"] == p.REVISION,
+            "activation provenance mismatch (seq/cell/revision)")
+    checkout = matched_root.resolve().parent.parent
+    bad = []
+    for fn, expected in info["code"].items():
+        cand = checkout / fn
+        if not cand.exists():
+            cand = checkout / "docs/wave3" / fn
+        if not cand.exists() or inp.sc.SHA(cand) != expected:
+            bad.append(fn)
+    require(not bad, f"states.json code hash mismatch vs {checkout.name}: {bad}")
+
+
 def run_cell(args):
     cell = args.cell
     out_dir = Path(args.out_dir) / cell
@@ -210,7 +227,7 @@ def run_cell(args):
     matched_root = Path(args.matched_root) if args.matched_root else MATCHED_ROOTS[cell]
     folder = matched_root / cell
     info = json.loads((folder / "states.json").read_text())
-    p.check_features(info, cell, man)
+    verify_matched_provenance(info, cell, man, matched_root)
     matched_path = folder / "matched.npz"
     matched_sha = inp.sc.SHA(matched_path)
     require(matched_sha == info["matched"], f"matched.npz checksum mismatch for {cell}")
