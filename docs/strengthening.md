@@ -69,3 +69,21 @@ the same answers. It costs source forwards, even with no target grades.
   selected by grouped reconstruction R-squared on calibration rows only,
   conditional on the projection fitted to that pool. A small signed average
   gap does not establish equivalence. Direction-specific results matter.
+
+## Queuing and retrieval
+
+Use a separate clean worktree at each pushed commit. Run the following
+launchers from their own checkouts after pulling, with the default dry run
+and then the explicit --submit argument. Newton uses submit_strengthen_falcon.sh.
+Stokes uses submit_strengthen_fits.sh, submit_strengthen_transfer.sh and
+submit_strengthen_reports.sh. The Stokes Falcon workers wait for the atomic
+Newton outputs using the registered job IDs. Reports have separate dependencies
+for common, fusion, matched, original, blind and historical.
+
+The sibling directory results_dec26_strengthen contains stage folders and
+job registries. From that directory, check each reports/*/SHA256SUMS with
+sha256sum --check. Each summary.md shows primary estimates and intervals.
+summary.json contains every paired contrast and splits.json holds run details
+including refit variation. To replay from local copies of the original
+December 24-26 archives use 136_strengthen_report.py STAGE --local. This
+writes to local_reports and leaves the Stokes reports alone.
